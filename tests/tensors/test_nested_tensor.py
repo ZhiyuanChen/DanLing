@@ -3018,6 +3018,24 @@ class TestPackedWithLengths:
         for actual, expected in zip(output, elements):
             assert_close(actual, expected + vector)
 
+    @pytest.mark.usefixtures("isolated_compiler")
+    def test_dynamic_extent(self):
+        from torch._dynamo.testing import CompileCounter
+
+        reference = NestedTensor([torch.empty(1, 6), torch.empty(1, 6)], ragged_dims=(0,))
+        features = reference.packed_with_lengths(torch.randn(11, 6), torch.tensor([4, 7]))
+        projection = torch.nn.Linear(6, 4)
+        counter = CompileCounter()
+
+        def operation(features, tokens):
+            return projection(features.values()), tokens.values().sin(), tokens.shape[1]
+
+        compiled = torch.compile(operation, backend=counter, fullgraph=True, dynamic=True)
+        for lengths in ((4, 6), (5, 7)):
+            tokens = reference.packed_with_lengths(torch.randn(sum(lengths), 3), torch.tensor(lengths))
+            torch.testing.assert_close(compiled(features, tokens), operation(features, tokens))
+        assert counter.frame_count == 1
+
     @pytest.mark.skipif(not hasattr(torch, "compile"), reason="torch.compile not available")
     def test_compiled_derivatives(self):
         reference = NestedTensor([torch.empty(1, 2), torch.empty(1, 2)])
@@ -3131,11 +3149,12 @@ class TestPackedWithSquareLengths:
         assert output.ragged_dims == (0, 1)
 
     @pytest.mark.skipif(not hasattr(torch, "compile"), reason="torch.compile not available")
-    def test_fullgraph_backward_across_square_lengths(self):
+    @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+    def test_fullgraph_backward_across_square_lengths(self, backend):
         reference = NestedTensor([torch.empty(1), torch.empty(1)])
         compiled = torch.compile(
             lambda ref, values, lengths: ref.packed_with_square_lengths(values, lengths).values().square().sum(),
-            backend="aot_eager",
+            backend=backend,
             fullgraph=True,
             dynamic=True,
         )

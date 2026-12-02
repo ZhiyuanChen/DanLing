@@ -3746,7 +3746,65 @@ def _packed_sole_ragged_dim(source: NestedTensor, dim_adj: int) -> bool:
     return source._ragged_rank == 1 and _packed_inner_ragged_dim(source, dim_adj)
 
 
-def _packed_without_dim(source: NestedTensor, dim_adj: int, values: Tensor, *, raw_output=False) -> NestedTensor:
+def _packed_symbolic_ragged_slice(source: NestedTensor, dim: int, selector: slice) -> NestedTensor:
+    r"""Slice each sample using tensor-backed extents and output-sized gather indices."""
+    from .nested_tensor import _packed_slice_bounds, _packed_slice_size_bindings
+
+    shape = source._physical_shape
+    ragged_dims = tuple(source._varying_dims)
+    suffix_dims = ragged_dims[ragged_dims.index(dim) + 1 :]
+    extents = shape[:, dim]
+    starts, lengths = _packed_slice_bounds(extents, selector)
+    output_shape = shape.clone()
+    output_shape[:, dim] = lengths
+    row_counts = output_shape[:, list(ragged_dims)].prod(dim=1)
+    offsets = torch.cat((row_counts.new_zeros(1), row_counts.cumsum(0))).to(source._offsets.dtype)
+    values = source.values()
+    if len(source):
+        size_binding, maximum_binding = _packed_slice_size_bindings(lengths, row_counts=row_counts)
+        total = size_binding.shape[0]
+        max_length = maximum_binding.shape[0]
+    else:
+        total = values.shape[0]
+        max_length = source._offsets.new_empty(()).expand(source._max_physical_dims()[dim])[selector].shape[0]
+    torch._check(total <= values.shape[0])
+    device = values.device
+    owners = torch.repeat_interleave(torch.arange(len(source), device=device), row_counts.to(device), output_size=total)
+    local = torch.arange(total, device=device) - offsets.to(device)[owners]
+    suffix = shape[:, list(suffix_dims)].prod(dim=1).to(device)[owners]
+    block = lengths.to(device)[owners] * suffix
+    selected = local.remainder(block)
+    rows = (
+        source._offsets.to(device)[owners]
+        + local.div(block, rounding_mode="floor") * extents.to(device)[owners] * suffix
+        + (starts.to(device)[owners] + selected.div(suffix, rounding_mode="floor") * selector.step) * suffix
+        + selected.remainder(suffix)
+    )
+    ragged_offsets = (
+        (offsets,)
+        if len(ragged_dims) == 1
+        else _tensor_backed_ragged_offsets(output_shape, ragged_dims, dtype=offsets.dtype)
+    )
+    result = _packed_with_shape(
+        source,
+        values.index_select(0, rows),
+        output_shape,
+        source._logical_shape_from_components(replace_dims={dim: max_length}),
+        offsets=offsets,
+        permutation=source._permutation,
+        ragged_offsets=ragged_offsets,
+        force_explicit_ragged_dims=ragged_dims,
+        raw_output=True,
+    )
+    if "_compile_ragged_extents" not in vars(result):
+        result._ragged_extents = result._new_ragged_extents()
+    result._exact_ragged_maxima = source._exact_ragged_maxima
+    return result
+
+
+def _packed_without_dim(
+    source: NestedTensor, dim_adj: int, values: Tensor, *, offsets: Tensor | None = None, raw_output=False
+) -> NestedTensor:
     r"""Rebuild after a static or singleton ragged dim has been consumed."""
     keep_dims = tuple(dim for dim in range(int(source._physical_shape.size(1))) if dim != dim_adj)
     shape, packed_sizes, element_shapes = source._shape_meta_from_components(keep_dims=keep_dims)
@@ -3754,14 +3812,23 @@ def _packed_without_dim(source: NestedTensor, dim_adj: int, values: Tensor, *, r
     logical_shape = list(source._logical_shape_from_components(keep_dims=keep_dims))
     if batch_first != source.batch_first and len(logical_shape) > 1:
         logical_shape[0], logical_shape[1] = logical_shape[1], logical_shape[0]
+    ragged_offsets = None
+    if offsets is not None:
+        ragged_dims = tuple(keep_dims.index(dim) for dim in source._varying_dims if dim != dim_adj)
+        if len(ragged_dims) == 1:
+            ragged_offsets = (offsets,)
+        elif ragged_dims:
+            ragged_offsets = _tensor_backed_ragged_offsets(shape, ragged_dims, dtype=offsets.dtype)
     return _packed_with_shape(
         source,
         values,
         shape,
         logical_shape,
+        offsets=offsets,
         permutation=tuple(dim - 1 if dim > dim_adj else dim for dim in source._permutation if dim != dim_adj),
         packed_sizes=packed_sizes,
         element_shapes=element_shapes,
+        ragged_offsets=ragged_offsets,
         preserve_ragged_offsets=dim_adj not in source._varying_dims,
         batch_first=batch_first,
         raw_output=raw_output,
@@ -7920,7 +7987,9 @@ def _static_subset_compile_safe(args, kwargs):
 
 
 def _select_compile_safe(args, kwargs):
-    return _batch_dim_compile_safe(args, kwargs) or _static_subset_compile_safe(args, kwargs)
+    source = args[0] if args else kwargs.get("input", kwargs.get("self"))
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    return source is not None and isinstance(dim, (int, torch.SymInt)) and -source.dim() <= dim < source.dim()
 
 
 def _subset_view_op(name, source, old_values, values, dim, physical_dim, parameters):
@@ -7963,6 +8032,22 @@ def _static_slice_bound(bound, extent, default):
     return torch.sym_min(torch.sym_max(position, 0), extent)
 
 
+def _slice_compile_safe(args, kwargs):
+    if _static_subset_compile_safe(args, kwargs):
+        return True
+    if not _select_compile_safe(args, kwargs):
+        return False
+    source = args[0] if args else kwargs.get("self", kwargs.get("input"))
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+    bounds = tuple(
+        args[index] if len(args) > index else kwargs.get(name)
+        for index, name in enumerate(("start", "end", "step"), start=2)
+    )
+    return _normalize_dim(dim, source.dim()) != _get_batch_dim(source) and all(
+        value is None or isinstance(value, (int, torch.SymInt)) for value in bounds
+    )
+
+
 @NestedTensorAtenRegistry.implement(aten.narrow.default)
 @NestedTensorAtenRegistry.implement(aten.narrow_copy.default)
 def narrow(func, args, kwargs):
@@ -7992,14 +8077,41 @@ def _select_nested(source: NestedTensor, dim: int, index: int):
     dim_adj = _translate_dim(source, dim)
     values_dim = _physical_to_values_dim(source, dim_adj)
     if values_dim is not None:
-        result = _packed_without_dim(source, dim_adj, source.values().select(values_dim, index))
+        return _packed_without_dim(source, dim_adj, source.values().select(values_dim, index))
+    return _packed_ragged_select(source, dim, dim_adj, index)
+
+
+def _packed_ragged_select(source: NestedTensor, dim: int, dim_adj: int, index: int) -> NestedTensor:
+    r"""Gather the selected coordinate in each sample and remove its ragged axis."""
+    shape = source._physical_shape
+    extents = shape[:, dim_adj]
+    if len(source) == 0:
+        extents = extents.new_full((1,), source._max_physical_dims()[dim_adj])
+    indices = extents + index if index < 0 else torch.full_like(extents, index)
+    in_bounds = ((indices >= 0) & (indices < extents)).all()
+    message = f"select(): index {index} is out of range for a NestedTensor element at dimension {dim}"
+    if _is_compiling() or _is_fake_tensor(in_bounds):
+        torch._assert_async(in_bounds, message)
+    elif not bool(in_bounds):
+        raise IndexError(message)
+
+    counts = _packed_ragged_group_counts(source, dim_adj)
+    offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0))).to(source._offsets.dtype)
+    values = source.values()
+    device = values.device
+    if source._ragged_rank == 1:
+        rows = source._offsets[:-1] + indices
     else:
-        extents = source._physical_shape[:, dim_adj]
-        if bool(((index < -extents) | (index >= extents)).any()):
-            raise IndexError(f"select(): index {index} is out of range for a NestedTensor element at dimension {dim}")
-        selected = narrow_nested(source, dim, index, 1, raw_output=True)
-        result = _packed_without_dim(selected, dim_adj, selected.values())
-    return result
+        ragged_dims = source._varying_dims
+        suffix_dims = ragged_dims[ragged_dims.index(dim_adj) + 1 :]
+        strides = shape[:, list(suffix_dims)].prod(1)
+        total = _ragged_reduction_size_binding(counts).shape[0]
+        batch = torch.repeat_interleave(torch.arange(len(source), device=device), counts.to(device), output_size=total)
+        local = torch.arange(total, device=device) - offsets.to(device)[batch]
+        stride = strides.to(device)[batch]
+        row = local.div(stride, rounding_mode="floor") * extents.to(device)[batch] + indices.to(device)[batch]
+        rows = source._offsets.to(device)[batch] + row * stride + local.remainder(stride)
+    return _packed_without_dim(source, dim_adj, values.index_select(0, rows.to(device)), offsets=offsets)
 
 
 def _batch_dim_compile_safe(args, kwargs):
@@ -8066,7 +8178,7 @@ def public_select_native(self, dim: int, index: int):
     return public_select(self, dim, index)
 
 
-@NestedTensorAtenRegistry.implement(aten.slice.Tensor, compile_safe=True, compile_guard=_static_subset_compile_safe)
+@NestedTensorAtenRegistry.implement(aten.slice.Tensor, compile_safe=True, compile_guard=_slice_compile_safe)
 def slice_tensor(func, args, kwargs):
     source = args[0]
     dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
@@ -8101,6 +8213,8 @@ def slice_tensor(func, args, kwargs):
             return _packed_batch_slice(source, begin, builtins.max(end - begin, 0), "aten.slice", raw_output=True)
         return source[list(range(begin, end, stride))]
     dim_adj = _translate_dim(source, dim)
+    if _is_compiling() or _is_fake_tensor(source._physical_shape):
+        return _packed_symbolic_ragged_slice(source, dim_adj, slice(start, stop, step))
     if _has_single_packed_ragged_dim(source, dim_adj) and step == 1:
         from .nested_tensor import _transform_metadata
 
@@ -8118,7 +8232,7 @@ def slice_tensor(func, args, kwargs):
     return _apply_per_element_nested(source, lambda value: func(value, dim_adj, start, stop, step))
 
 
-@NestedTensorFuncRegistry.implement(aten.slice.Tensor, compile_safe=True, compile_guard=_static_subset_compile_safe)
+@NestedTensorFuncRegistry.implement(aten.slice.Tensor, compile_safe=True, compile_guard=_slice_compile_safe)
 def public_slice_tensor(self, dim=0, start=None, end=None, step=1):
     if _static_subset_compile_safe((self, dim), {}):
         if _uses_packed_view_autograd(self):

@@ -252,12 +252,16 @@ def _metadata_tensors_equal_fake(lhs: Tensor, rhs: Tensor) -> Tensor:
 
 @torch.library.custom_op("danling::_packed_slice_size_bindings", mutates_args=())
 def _packed_slice_size_bindings(
-    lengths: Tensor, total: int | None = None, maximum: int | None = None, capacity: int | None = None
+    lengths: Tensor,
+    total: int | None = None,
+    maximum: int | None = None,
+    capacity: int | None = None,
+    row_counts: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     r"""Bind packed rows and either their actual maximum or a retained capacity."""
     if maximum is not None and capacity is not None:
         raise ValueError("packed layout cannot supply both an exact maximum and a retained capacity")
-    actual_total = int(lengths.sum().item())
+    actual_total = int((lengths if row_counts is None else row_counts).sum().item())
     if total is not None and total != actual_total:
         raise RuntimeError("packed layout lengths must sum to the supplied total")
     actual_maximum = int(lengths.max().item()) if lengths.numel() else 0
@@ -271,7 +275,11 @@ def _packed_slice_size_bindings(
 
 @_packed_slice_size_bindings.register_fake
 def _packed_slice_size_bindings_fake(
-    lengths: Tensor, total: int | None = None, maximum: int | None = None, capacity: int | None = None
+    lengths: Tensor,
+    total: int | None = None,
+    maximum: int | None = None,
+    capacity: int | None = None,
+    row_counts: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     if maximum is not None and capacity is not None:
         raise ValueError("packed layout cannot supply both an exact maximum and a retained capacity")
@@ -291,13 +299,19 @@ def _packed_slice_size_bindings_fake(
 
 def _packed_slice_bounds(lengths: Tensor, selector: slice) -> tuple[Tensor, Tensor]:
     r"""Normalize positive-step Python slices independently for tensor-backed lengths."""
-    step = min(selector.indices(0)[2], _INT64_MAX)
+    step = 1 if selector.step is None else selector.step
+    if not isinstance(step, torch.SymInt):
+        step = min(slice(None, None, step).indices(0)[2], _INT64_MAX)
 
     def bound(value, default):
         if value is None:
             return default
-        value = max(-_INT64_MAX, min(_INT64_MAX, operator.index(value)))
-        position = lengths + value if value < 0 else torch.full_like(lengths, value)
+        if isinstance(value, torch.SymInt):
+            scalar = torch.scalar_tensor(value, dtype=lengths.dtype, device=lengths.device)
+            position = torch.where(scalar < 0, lengths + scalar, scalar)
+        else:
+            value = max(-_INT64_MAX, min(_INT64_MAX, operator.index(value)))
+            position = lengths + value if value < 0 else torch.full_like(lengths, value)
         return torch.minimum(position.clamp_min(0), lengths)
 
     starts = bound(selector.start, torch.zeros_like(lengths))
@@ -2273,7 +2287,14 @@ class NestedTensor(torch.Tensor):
     def _new_ragged_extents(self) -> Tensor:
         r"""Bind every current ragged-axis maximum in one zero-storage child."""
         physical = self._max_physical_dims()
-        return self._offsets.new_empty((0, *(physical[axis] for axis in self._ragged_dims)))
+        extents = self._offsets.new_empty((0, *(physical[axis] for axis in self._ragged_dims)))
+        if not _is_compiling() and not _is_fake_tensor(extents):
+            from torch._dynamo import maybe_mark_dynamic
+
+            # Flattened children are symbolized independently of the outer wrapper.
+            for index in range(1, extents.dim()):
+                maybe_mark_dynamic(extents, index)
+        return extents
 
     @property
     def _ragged_extents(self) -> Tensor:
@@ -3993,6 +4014,7 @@ class NestedTensor(torch.Tensor):
         Flatten elements and concatenate along the ragged dimension (no padding).
 
         This is particularly useful when calculating loss or passing `Linear` to avoid unnecessary computation.
+        Use `values()` to read packed values inside `torch.compile`.
 
         Examples:
             >>> nested_tensor = NestedTensor([torch.randn(9, 8), torch.randn(11, 8)])
@@ -5146,8 +5168,7 @@ class NestedTensor(torch.Tensor):
             mark_values_dynamic=False,
         )
         result._exact_ragged_maxima = True
-        if symbolic_lengths:
-            result._ragged_extents = result._new_ragged_extents()
+        result._ragged_extents = result._new_ragged_extents()
         if _is_compiling() or _needs_packed_bridge(packed_values):
             return result._packed_like_unchecked(packed_values)
         return result
