@@ -1824,6 +1824,30 @@ class TestIndexingOps:
                 actual_gradients = actual_gradients[0].unbind()
             torch.testing.assert_close(actual_gradients, expected_gradients)
 
+    @pytest.mark.parametrize("dim,index", [(1, 1), (2, -1)])
+    def test_compiled_ragged_select(self, device, dim, index):
+        def select(value):
+            return torch.select(value, dim, index)
+
+        parts = [torch.randn(m, n, 3, device=device, requires_grad=True) for m, n in ((2, 3), (4, 5))]
+        source = NT(parts, ragged_dims=(0, 1))
+        compiled = torch.compile(select, backend="aot_eager", fullgraph=True, dynamic=True)
+        actual = compiled(source)
+        expected = [part.select(dim - 1, index) for part in parts]
+        torch.testing.assert_close(actual.unbind(), expected)
+        actual_grad = torch.autograd.grad(actual.square().sum(), parts)
+        expected_grad = torch.autograd.grad(sum(part.square().sum() for part in expected), parts)
+        torch.testing.assert_close(actual_grad, expected_grad)
+
+    def test_compiled_select_bounds(self):
+        def select(value):
+            return torch.select(value, 1, 2)
+
+        source = NT([torch.zeros(3, 2), torch.zeros(2, 4)], ragged_dims=(0, 1))
+        compiled = torch.compile(select, backend="aot_eager", fullgraph=True, dynamic=True)
+        with pytest.raises(RuntimeError, match="out of range"):
+            compiled(source)
+
     @pytest.mark.parametrize("batch_first", [True, False])
     def test_select_layout(self, device, batch_first):
         parts = [torch.randn(m, 3, n, device=device, requires_grad=True) for m, n in ((1, 2), (2, 4))]
@@ -1863,6 +1887,22 @@ class TestIndexingOps:
         expected_grads = torch.autograd.grad(sum(result.sum() for result in reference), elements)
         for result, expected in zip(actual_grads, expected_grads):
             assert_close(result, expected)
+
+    @pytest.mark.parametrize("axis,selection", [(1, slice(None, 1)), (2, slice(-3, None, 2))])
+    def test_compiled_ragged_slice(self, device, axis, selection):
+        def select(value):
+            return value[(slice(None),) * axis + (selection,)]
+
+        parts = [torch.randn(m, n, device=device, requires_grad=True) for m, n in ((2, 3), (4, 5), (0, 1))]
+        source = NT(parts, ragged_dims=(0, 1))
+        compiled = torch.compile(select, backend="aot_eager", fullgraph=True, dynamic=True)
+        actual = compiled(source)
+        expected = [part[(slice(None),) * (axis - 1) + (selection,)] for part in parts]
+        assert_close(actual.unbind(), expected)
+        assert_close(
+            torch.autograd.grad(actual.sum(), parts),
+            torch.autograd.grad(sum(part.sum() for part in expected), parts),
+        )
 
     @pytest.mark.parametrize("operation", [torch.index_add, torch.index_copy])
     def test_static_axis_writes(self, operation):

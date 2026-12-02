@@ -1475,6 +1475,8 @@ def _binary_single_element_nested_broadcast(
 
 def _needs_joint_ragged_broadcast(lhs: NestedTensor, rhs: NestedTensor, *, preserve_frame: bool = False) -> bool:
     r"""Choose joint coordinates before directional paths can assert equal offsets."""
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
     from .aten_functions import _is_fake_tensor
 
     if (
@@ -1492,11 +1494,18 @@ def _needs_joint_ragged_broadcast(lhs: NestedTensor, rhs: NestedTensor, *, prese
         return False
     if lhs._ragged_dims != rhs._ragged_dims or lhs._permutation != rhs._permutation:
         return True
+    # Classifying the packed tensors does not require an autograd projection.
+    compiling_layout = _is_compiling() or _is_fake_tensor(lhs._packed_values) or _is_fake_tensor(rhs._packed_values)
     if lhs._same_row_splits(rhs):
-        return False
+        if not compiling_layout:
+            return False
+        # AOT replay can alias split tensors that were distinct during tracing.
+        # Keep independent symbolic ragged extents on the joint path.
+        lhs_extents, rhs_extents = lhs._max_physical_dims(), rhs._max_physical_dims()
+        return not all(statically_known_true(lhs_extents[axis] == rhs_extents[axis]) for axis in lhs._ragged_dims)
     # Independent partitions may match now and broadcast differently on the
     # next invocation. Their equality is not a valid compile-time assumption.
-    if _is_compiling() or _is_fake_tensor(lhs.values()) or _is_fake_tensor(rhs.values()):
+    if compiling_layout:
         return True
     return not lhs._has_same_structure(rhs)
 
