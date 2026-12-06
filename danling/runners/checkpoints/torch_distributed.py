@@ -555,7 +555,7 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             state["results"] = history.getvalue()
         if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
             return state
-        local = {}
+        local: dict[str, Any] = {}
         for key in ("dataloaders", "fault_tolerance"):
             if key in state:
                 local[key] = state.pop(key)

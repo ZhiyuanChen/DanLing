@@ -5202,7 +5202,7 @@ def count_nonzero(input: NestedTensor, dim: int | Sequence[int] | None = None):
     """
     if dim is None:
         return torch.count_nonzero(input.values())
-    dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
+    dims = [dim] if isinstance(dim, int) else [int(axis) for axis in dim]
     batch_dim = 0 if input.dim() == 1 else _get_batch_dim(input)
     for d in dims:
         if _normalize_dim(d, input.dim()) == batch_dim:

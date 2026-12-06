@@ -1436,7 +1436,7 @@ class BaseRunner(metaclass=MetaRunner):
             elif os.path.isdir(checkpoint_id):
                 # A directory checkpoint is a DCP checkpoint (the DDP/distributed default). Its runner config
                 # is written alongside the sharded state as ``runner.yaml`` -- readable without a process
-                # group -- so read it directly instead of requiring the caller to pre-select the backend
+                # group -- so read it directly instead of requiring the caller to preselect the backend
                 # runner class before the stack is even known.
                 runner_yaml = os.path.join(os.fsdecode(checkpoint_id), "runner.yaml")
                 if not os.path.isfile(runner_yaml):
