@@ -6669,7 +6669,7 @@ components are bound.</p>
             <span class="k">elif</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="n">checkpoint_id</span><span class="p">):</span>
                 <span class="c1"># A directory checkpoint is a DCP checkpoint (the DDP/distributed default). Its runner config</span>
                 <span class="c1"># is written alongside the sharded state as ``runner.yaml`` -- readable without a process</span>
-                <span class="c1"># group -- so read it directly instead of requiring the caller to pre-select the backend</span>
+                <span class="c1"># group -- so read it directly instead of requiring the caller to preselect the backend</span>
                 <span class="c1"># runner class before the stack is even known.</span>
                 <span class="n">runner_yaml</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">fsdecode</span><span class="p">(</span><span class="n">checkpoint_id</span><span class="p">),</span> <span class="s2">"runner.yaml"</span><span class="p">)</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">runner_yaml</span><span class="p">):</span>
@@ -10600,7 +10600,7 @@ are intentionally untouched.</p>
         <span class="k">elif</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isdir</span><span class="p">(</span><span class="n">checkpoint_id</span><span class="p">):</span>
             <span class="c1"># A directory checkpoint is a DCP checkpoint (the DDP/distributed default). Its runner config</span>
             <span class="c1"># is written alongside the sharded state as ``runner.yaml`` -- readable without a process</span>
-            <span class="c1"># group -- so read it directly instead of requiring the caller to pre-select the backend</span>
+            <span class="c1"># group -- so read it directly instead of requiring the caller to preselect the backend</span>
             <span class="c1"># runner class before the stack is even known.</span>
             <span class="n">runner_yaml</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">fsdecode</span><span class="p">(</span><span class="n">checkpoint_id</span><span class="p">),</span> <span class="s2">"runner.yaml"</span><span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isfile</span><span class="p">(</span><span class="n">runner_yaml</span><span class="p">):</span>
