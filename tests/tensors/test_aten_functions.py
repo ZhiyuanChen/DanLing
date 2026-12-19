@@ -1839,6 +1839,36 @@ class TestIndexingOps:
         torch.testing.assert_close(source.unbind(), parts)
         torch.testing.assert_close(torch.autograd.grad(source.square().sum(), parts), [2 * part for part in parts])
 
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_retained_index_shape(self, device, compiled, isolated_compiler):
+        def subset(x):
+            return x.select(1, 1), x[:, 1:]
+
+        values = torch.arange(26.0, device=device)
+        source = NT.from_packed(
+            values, torch.tensor([0, 6, 26]), torch.tensor([[2, 3], [4, 5]]), ragged_dims=(0, 1), outer_size=(2, 7, 8)
+        )
+        run = torch.compile(subset, backend="aot_eager", fullgraph=True, dynamic=True) if compiled else subset
+        selected, sliced = run(source)
+        assert selected.shape == (2, 5)
+        assert sliced.shape == (2, 3, 5)
+        parts = (values[:6].view(2, 3), values[6:].view(4, 5))
+        torch.testing.assert_close(selected.unbind(), [part[1] for part in parts])
+        torch.testing.assert_close(sliced.unbind(), [part[1:] for part in parts])
+
+    @pytest.mark.parametrize("offset_dtype,size_dtype", [(torch.int16, torch.int16), (torch.long, torch.int8)])
+    def test_select_integer_metadata(self, device, offset_dtype, size_dtype):
+        values = torch.arange(5.0, device=device)
+        source = NT.from_packed(
+            values,
+            torch.tensor([0, 2, 5], dtype=offset_dtype),
+            torch.tensor([[2], [3]], dtype=size_dtype),
+            ragged_dims=(0,),
+        )
+        torch.testing.assert_close(source.select(1, 1).unbind(), (values[1], values[3]))
+        with pytest.raises(IndexError):
+            source.select(1, -257)
+
     @pytest.mark.parametrize("dim,index", [(1, 1), (2, -1)])
     def test_compiled_ragged_select(self, device, dim, index):
         def select(value):
@@ -1902,6 +1932,19 @@ class TestIndexingOps:
         expected_grads = torch.autograd.grad(sum(result.sum() for result in reference), elements)
         for result, expected in zip(actual_grads, expected_grads):
             assert_close(result, expected)
+
+    def test_unsigned_slice_bounds(self, device, isolated_compiler):
+        values = torch.arange(26.0, device=device, requires_grad=True)
+        source = NT.from_packed(
+            values, torch.tensor([0, 6, 26]), torch.tensor([[2, 3], [4, 5]], dtype=torch.uint8), ragged_dims=(0, 1)
+        )
+        crop = torch.compile(lambda x: x[:, :-3], backend="aot_eager", fullgraph=True, dynamic=True)
+        actual = crop(source)
+        expected = (values[:6].view(2, 3)[:-3], values[6:].view(4, 5)[:-3])
+        torch.testing.assert_close(actual.unbind(), expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.sum(), values), torch.autograd.grad(sum(part.sum() for part in expected), values)
+        )
 
     @pytest.mark.parametrize("axis,selection", [(1, slice(None, 1)), (2, slice(-3, None, 2))])
     def test_compiled_ragged_slice(self, device, axis, selection):

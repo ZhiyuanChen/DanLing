@@ -3801,6 +3801,22 @@ class TestSlicing:
             torch.autograd.grad(sum(part.square().sum() for part in expected), references),
         )
 
+    @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
+    def test_joint_ragged_slice(self, device, backend, isolated_compiler):
+        def crop(source):
+            return source[:, 1:, :-1]
+
+        compiled = torch.compile(crop, backend=backend, fullgraph=True, dynamic=True)
+        for shapes in (((2, 3), (4, 5)), ((0, 1), (3, 4))):
+            parts = [torch.randn(*shape, device=device, requires_grad=True) for shape in shapes]
+            actual = compiled(NT(parts, ragged_dims=(0, 1))).unbind()
+            expected = [part[1:, :-1] for part in parts]
+            torch.testing.assert_close(actual, expected)
+            probes = [torch.randn_like(part) for part in expected]
+            torch.testing.assert_close(
+                torch.autograd.grad(actual, parts, probes), torch.autograd.grad(expected, parts, probes)
+            )
+
     @pytest.mark.parametrize("backend", [None, "aot_eager"])
     @pytest.mark.parametrize(
         ("selection", "transpose"),

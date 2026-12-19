@@ -3746,40 +3746,72 @@ def _packed_sole_ragged_dim(source: NestedTensor, dim_adj: int) -> bool:
     return source._ragged_rank == 1 and _packed_inner_ragged_dim(source, dim_adj)
 
 
-def _packed_symbolic_ragged_slice(source: NestedTensor, dim: int, selector: slice) -> NestedTensor:
-    r"""Slice each sample using tensor-backed extents and output-sized gather indices."""
+def _ragged_indexed_shape(
+    source: NestedTensor, *, drop_dim: int | None = None, maxima: dict[int, int] | None = None
+) -> torch.Size:
+    r"""Keep exact sample maxima for ragged results and retained extents for empty batches."""
+    from .nested_tensor import _layout_scalar
+
+    physical = list(source._max_physical_dims())
+    if len(source) and not source._exact_ragged_maxima:
+        for axis in source._varying_dims:
+            if axis != drop_dim and (maxima is None or axis not in maxima):
+                physical[axis] = _layout_scalar(source._physical_shape[:, axis].amax())
+                torch._check(physical[axis] >= 0)
+    if maxima is not None:
+        for axis, size in maxima.items():
+            physical[axis] = size
+    if drop_dim is not None:
+        physical.pop(drop_dim)
+    return source._logical_shape_from_physical_dims(physical)
+
+
+def _packed_symbolic_ragged_slice(source: NestedTensor, selectors: dict[int, slice]) -> NestedTensor:
+    r"""Gather all sliced ragged coordinates in a single output-sized index."""
     from .nested_tensor import _packed_slice_bounds, _packed_slice_size_bindings
 
     shape = source._physical_shape
     ragged_dims = tuple(source._varying_dims)
-    suffix_dims = ragged_dims[ragged_dims.index(dim) + 1 :]
-    extents = shape[:, dim]
-    starts, lengths = _packed_slice_bounds(extents, selector)
     output_shape = shape.clone()
-    output_shape[:, dim] = lengths
+    starts = {}
+    for dim, selector in selectors.items():
+        starts[dim], lengths = _packed_slice_bounds(shape[:, dim], selector)
+        output_shape[:, dim] = lengths
+
+    # Bind only the final packed size. An intermediate gather would introduce
+    # dynamic sizes unavailable in the single __getitem__ result.
     row_counts = output_shape[:, list(ragged_dims)].prod(dim=1)
     offsets = torch.cat((row_counts.new_zeros(1), row_counts.cumsum(0))).to(source._offsets.dtype)
     values = source.values()
+    maxima = {}
     if len(source):
-        size_binding, maximum_binding = _packed_slice_size_bindings(lengths, row_counts=row_counts)
-        total = size_binding.shape[0]
-        max_length = maximum_binding.shape[0]
+        total = None
+        for dim in selectors:
+            size, maximum = _packed_slice_size_bindings(output_shape[:, dim], total=total, row_counts=row_counts)
+            total = size.shape[0]
+            maxima[dim] = maximum.shape[0]
     else:
         total = values.shape[0]
-        max_length = source._offsets.new_empty(()).expand(source._max_physical_dims()[dim])[selector].shape[0]
+        for dim, selector in selectors.items():
+            maxima[dim] = source._offsets.new_empty(()).expand(source._max_physical_dims()[dim])[selector].shape[0]
     torch._check(total <= values.shape[0])
     device = values.device
     owners = torch.repeat_interleave(torch.arange(len(source), device=device), row_counts.to(device), output_size=total)
     local = torch.arange(total, device=device) - offsets.to(device)[owners]
-    suffix = shape[:, list(suffix_dims)].prod(dim=1).to(device)[owners]
-    block = lengths.to(device)[owners] * suffix
-    selected = local.remainder(block)
-    rows = (
-        source._offsets.to(device)[owners]
-        + local.div(block, rounding_mode="floor") * extents.to(device)[owners] * suffix
-        + (starts.to(device)[owners] + selected.div(suffix, rounding_mode="floor") * selector.step) * suffix
-        + selected.remainder(suffix)
-    )
+    # Restore inner axes first so that every suffix has its original stride.
+    for dim in reversed(ragged_dims):
+        if dim not in selectors:
+            continue
+        suffix_dims = ragged_dims[ragged_dims.index(dim) + 1 :]
+        stride = shape[:, list(suffix_dims)].prod(dim=1).to(device)[owners]
+        length = output_shape[:, dim].to(device)[owners]
+        position = local.div(stride, rounding_mode="floor")
+        prefix = position.div(length, rounding_mode="floor")
+        coordinate = position - prefix * length
+        original = prefix * shape[:, dim].to(device)[owners] + starts[dim].to(device)[owners]
+        step = 1 if selectors[dim].step is None else selectors[dim].step
+        local = local + (original + coordinate * step - position) * stride
+    rows = source._offsets.to(device)[owners] + local
     ragged_offsets = (
         (offsets,)
         if len(ragged_dims) == 1
@@ -3789,7 +3821,7 @@ def _packed_symbolic_ragged_slice(source: NestedTensor, dim: int, selector: slic
         source,
         values.index_select(0, rows),
         output_shape,
-        source._logical_shape_from_components(replace_dims={dim: max_length}),
+        _ragged_indexed_shape(source, maxima=maxima),
         offsets=offsets,
         permutation=source._permutation,
         ragged_offsets=ragged_offsets,
@@ -3798,7 +3830,7 @@ def _packed_symbolic_ragged_slice(source: NestedTensor, dim: int, selector: slic
     )
     if "_compile_ragged_extents" not in vars(result):
         result._ragged_extents = result._new_ragged_extents()
-    result._exact_ragged_maxima = source._exact_ragged_maxima
+    result._exact_ragged_maxima = bool(len(source))
     return result
 
 
@@ -3809,7 +3841,11 @@ def _packed_without_dim(
     keep_dims = tuple(dim for dim in range(int(source._physical_shape.size(1))) if dim != dim_adj)
     shape, packed_sizes, element_shapes = source._shape_meta_from_components(keep_dims=keep_dims)
     batch_first = source.batch_first or dim_adj == 0
-    logical_shape = list(source._logical_shape_from_components(keep_dims=keep_dims))
+    logical_shape = list(
+        _ragged_indexed_shape(source, drop_dim=dim_adj)
+        if offsets is not None
+        else source._logical_shape_from_components(keep_dims=keep_dims)
+    )
     if batch_first != source.batch_first and len(logical_shape) > 1:
         logical_shape[0], logical_shape[1] = logical_shape[1], logical_shape[0]
     ragged_offsets = None
@@ -8087,7 +8123,7 @@ def _select_nested(source: NestedTensor, dim: int, index: int):
 def _packed_ragged_select(source: NestedTensor, dim: int, dim_adj: int, index: int) -> NestedTensor:
     r"""Gather the selected coordinate in each sample and remove its ragged axis."""
     shape = source._physical_shape
-    extents = shape[:, dim_adj]
+    extents = shape[:, dim_adj].to(torch.long)
     if len(source) == 0:
         extents = extents.new_full((1,), source._max_physical_dims()[dim_adj])
     indices = extents + index if index < 0 else torch.full_like(extents, index)
@@ -8114,7 +8150,13 @@ def _packed_ragged_select(source: NestedTensor, dim: int, dim_adj: int, index: i
         stride = strides.to(device)[batch]
         row = local.div(stride, rounding_mode="floor") * extents.to(device)[batch] + indices.to(device)[batch]
         rows = source._offsets.to(device)[batch] + row * stride + local.remainder(stride)
-    return _packed_without_dim(source, dim_adj, values.index_select(0, rows.to(device)), offsets=offsets)
+    result = _packed_without_dim(source, dim_adj, values.index_select(0, rows.to(device)), offsets=offsets)
+    if len(source) and result._ragged_rank and not source._exact_ragged_maxima:
+        # A newly computed maximum needs a formal child across the graph boundary.
+        if getattr(result, "_compile_ragged_extents", None) is None:
+            result._ragged_extents = result._new_ragged_extents()
+        result._exact_ragged_maxima = True
+    return result
 
 
 def _batch_dim_compile_safe(args, kwargs):
@@ -8217,7 +8259,7 @@ def slice_tensor(func, args, kwargs):
         return source[list(range(begin, end, stride))]
     dim_adj = _translate_dim(source, dim)
     if _is_compiling() or _is_fake_tensor(source._physical_shape):
-        return _packed_symbolic_ragged_slice(source, dim_adj, slice(start, stop, step))
+        return _packed_symbolic_ragged_slice(source, {dim_adj: slice(start, stop, step)})
     if _has_single_packed_ragged_dim(source, dim_adj) and step == 1:
         from .nested_tensor import _transform_metadata
 

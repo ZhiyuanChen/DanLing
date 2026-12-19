@@ -299,6 +299,8 @@ def _packed_slice_size_bindings_fake(
 
 def _packed_slice_bounds(lengths: Tensor, selector: slice) -> tuple[Tensor, Tensor]:
     r"""Normalize positive-step Python slices independently for tensor-backed lengths."""
+    # Negative bounds and empty spans must not wrap in the metadata dtype.
+    lengths = lengths.to(torch.long)
     step = 1 if selector.step is None else selector.step
     if not isinstance(step, torch.SymInt):
         step = min(slice(None, None, step).indices(0)[2], _INT64_MAX)
@@ -5601,6 +5603,14 @@ class NestedTensor(torch.Tensor):
             if self._element_shapes is not None and any(len(shape) != physical_rank for shape in self._element_shapes):
                 return None
             result = self
+            if _is_compiling() or _is_fake_tensor(self._physical_shape):
+                from .aten_functions import _packed_symbolic_ragged_slice
+
+                selectors = {dim: index[dim] for dim in varying_dims if index[dim] != slice(None)}
+                result = _packed_symbolic_ragged_slice(self, selectors)
+                result = result._packed_like_unchecked(result._packed_values, reuse_wrapper=True)
+                result._gathered_subset = True
+                index = tuple(slice(None) if dim in selectors else selector for dim, selector in enumerate(index))
             for dim, selector in enumerate(index, start=1):
                 if selector != slice(None):
                     result = torch.ops.aten.slice.Tensor(result, dim, selector.start, selector.stop, selector.step or 1)
