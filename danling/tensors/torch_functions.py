@@ -1855,9 +1855,10 @@ def broadcast_tensors(*tensors):
 
 
 @NestedTensorFuncRegistry.implement(torch.narrow)
+@NestedTensorFuncRegistry.implement(torch.ops.aten.narrow.default)
 def narrow(input: NestedTensor, dim: int, start, length: int):
     r"""
-    Returns a narrowed view of the input along one dimension.
+    Returns a narrowed selection of the input along one dimension.
     See also [torch.narrow][].
 
     ``dim`` numbers the logical shape, so the batch dimension selects samples and every other
@@ -1887,10 +1888,14 @@ def narrow(input: NestedTensor, dim: int, start, length: int):
     """
     from .aten_functions import _static_subset_compile_safe, narrow_nested
 
-    if _static_subset_compile_safe((input, dim), {}) and not _uses_packed_view_autograd(input):
+    static = _static_subset_compile_safe((input, dim), {})
+    if static and not _uses_packed_view_autograd(input):
         with torch._C.DisableTorchFunctionSubclass():
             return torch.narrow(input, dim, start, length)
-    return narrow_nested(input, dim, start, length)
+    result = narrow_nested(input, dim, start, length)
+    if not static and _normalize_dim(dim, input.dim()) != _get_batch_dim(input):
+        result._gathered_subset = True
+    return result
 
 
 def _split_spans(extent: int, split_size_or_sections, op_name: str) -> tuple[tuple[int, int], ...]:

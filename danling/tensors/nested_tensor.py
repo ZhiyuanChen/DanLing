@@ -522,6 +522,7 @@ class NestedTensor(torch.Tensor):
     _permutation: tuple[int, ...]
     _physical_shape: Tensor
     _is_pytree_placeholder = False
+    _gathered_subset = False
     _flatten_sentinel: Tensor = torch.empty(0)
     _compile_ragged_extents: Tensor
     _logical_shape: torch.Size
@@ -2394,6 +2395,7 @@ class NestedTensor(torch.Tensor):
         return inner_tensors, {
             "requires_grad": self.requires_grad,
             "is_aot_tangent": vars(self).get("_is_aot_tangent", False),
+            "gathered_subset": self._gathered_subset,
             "view_ops": encoded_view_ops,
             "view_binding_count": len(view_bindings),
             "view_offset_binding": vars(self).get("_view_offset_binding"),
@@ -2436,6 +2438,7 @@ class NestedTensor(torch.Tensor):
         ctx = dict(ctx)
         wrapper_requires_grad = bool(ctx.pop("requires_grad", values.requires_grad))
         is_aot_tangent = bool(ctx.pop("is_aot_tangent", False))
+        gathered_subset = ctx.pop("gathered_subset", False)
         encoded_view_ops = ctx.pop("view_ops", ())
         view_binding_count = ctx.pop("view_binding_count", 0)
         view_bindings = tuple(
@@ -2545,6 +2548,7 @@ class NestedTensor(torch.Tensor):
             if max_length_binding is not None:
                 result._ragged_extents = max_length_binding
             result._is_aot_tangent = is_aot_tangent
+            result._gathered_subset = gathered_subset
             result._unflattened_autograd = True
             if "_packed_shape" in inner_tensors:
                 result._packed_shape = inner_tensors["_packed_shape"]
@@ -2600,6 +2604,7 @@ class NestedTensor(torch.Tensor):
         result._invalidate_transient_caches()
         result._exact_ragged_maxima = exact_ragged_maxima
         result._is_aot_tangent = is_aot_tangent
+        result._gathered_subset = gathered_subset
         result._unflattened_autograd = True
         if "_packed_shape" in inner_tensors:
             result._packed_shape = inner_tensors["_packed_shape"]
@@ -2884,6 +2889,10 @@ class NestedTensor(torch.Tensor):
         if kwargs is None:
             kwargs = {}
 
+        if args and isinstance(args[0], NestedTensor) and args[0]._gathered_subset:
+            alias = func._schema.arguments[0].alias_info
+            if alias is not None and alias.is_write:
+                args[0]._check_subset_write()
         rebase_result = _native_rebase_dispatch(func, args, kwargs)
         if rebase_result is not NotImplemented:
             return rebase_result
@@ -5692,10 +5701,12 @@ class NestedTensor(torch.Tensor):
         )
         if max_length_binding is not None:
             result._ragged_extents = max_length_binding if ragged_selector is None else result._new_ragged_extents()
-        return result._packed_like_unchecked(values, reuse_wrapper=True)
+        result = result._packed_like_unchecked(values, reuse_wrapper=True)
+        result._gathered_subset = ragged_selector is not None
+        return result
 
-    def _packed_static_integer_index(self, rest: tuple) -> Self | None:
-        r"""Apply static basic selections through their native view owners."""
+    def _packed_integer_index(self, rest: tuple) -> Self | None:
+        r"""Apply basic selections that leave a packed ragged axis."""
         physical_rank = int(self._physical_shape.size(1))
         if len(rest) > physical_rank:
             return None
@@ -5704,7 +5715,8 @@ class NestedTensor(torch.Tensor):
             return None
         if any(type(selector) is not int and not isinstance(selector, slice) for selector in selectors):
             return None
-        if any(selector != slice(None) and dim not in self._static_dims for dim, selector in enumerate(selectors)):
+        ragged = [selectors[dim] for dim in self._varying_dims if selectors[dim] != slice(None)]
+        if ragged and (len(ragged) != 1 or type(ragged[0]) is not int or self._ragged_rank == 1):
             return None
         if any(
             isinstance(selector, slice) and selector.step is not None and selector.step <= 0 for selector in selectors
@@ -5968,7 +5980,7 @@ class NestedTensor(torch.Tensor):
                 newaxis_output = self._packed_newaxis_index(tuple(rest))
                 if newaxis_output is not None:
                     return newaxis_output
-                integer_output = self._packed_static_integer_index(tuple(rest))
+                integer_output = self._packed_integer_index(tuple(rest))
                 if integer_output is not None:
                     return integer_output
                 slice_output = self._packed_physical_slice(tuple(rest))
@@ -6018,7 +6030,7 @@ class NestedTensor(torch.Tensor):
                     newaxis_output = self._packed_newaxis_index(tuple(rest))
                     if newaxis_output is not None:
                         return newaxis_output
-                    integer_output = self._packed_static_integer_index(tuple(rest))
+                    integer_output = self._packed_integer_index(tuple(rest))
                     if integer_output is not None:
                         return integer_output
                     slice_output = self._packed_physical_slice(tuple(rest))
@@ -6088,6 +6100,10 @@ class NestedTensor(torch.Tensor):
             )
         raise ValueError(f"Unsupported index type {type(index)}")
 
+    def _check_subset_write(self) -> None:
+        if self._gathered_subset:
+            raise RuntimeError("Cannot modify a gathered ragged selection in place. Use clone() for a writable copy.")
+
     def __setitem__(self, index: _Index | tuple[_Index, ...], value: Tensor | int | float | bool) -> None:
         r"""
         Set values in the NestedTensor at the specified index.
@@ -6105,6 +6121,7 @@ class NestedTensor(torch.Tensor):
             >>> nested_tensor.shape
             torch.Size([2, 4])
         """
+        self._check_subset_write()
         if isinstance(index, int):
             self._invalidate_transient_caches()
             if isinstance(value, NestedTensor):

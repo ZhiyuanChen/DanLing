@@ -7549,6 +7549,7 @@ def _prepare_native_alias_result(
     source = args[0]
     if not native_ready:
         result = _native_view_result(source, result, logical_strides=logical_strides, logical_offset=logical_offset)
+    result._gathered_subset = source._gathered_subset
     inherited = _inherited_view_ops(source) if view_ops is not None else ()
     if not view_ops and view_ops is not None:
         # Identity aliases used by tensor conversion preserve the existing ABI.
@@ -8078,7 +8079,9 @@ def _select_nested(source: NestedTensor, dim: int, index: int):
     values_dim = _physical_to_values_dim(source, dim_adj)
     if values_dim is not None:
         return _packed_without_dim(source, dim_adj, source.values().select(values_dim, index))
-    return _packed_ragged_select(source, dim, dim_adj, index)
+    result = _packed_ragged_select(source, dim, dim_adj, index)
+    result._gathered_subset = True
+    return result
 
 
 def _packed_ragged_select(source: NestedTensor, dim: int, dim_adj: int, index: int) -> NestedTensor:
@@ -8244,7 +8247,10 @@ def public_slice_tensor(self, dim=0, start=None, end=None, step=1):
         with torch._C.DisableTorchFunctionSubclass():
             return aten.slice.Tensor(self, dim, start, end, step)
     result = slice_tensor(aten.slice.Tensor, (self, dim, start, end, step), {})
-    return result._packed_like_unchecked(result._packed_values, reuse_wrapper=True)
+    result = result._packed_like_unchecked(result._packed_values, reuse_wrapper=True)
+    if _normalize_dim(dim, self.dim()) != _get_batch_dim(self):
+        result._gathered_subset = True
+    return result
 
 
 @NestedTensorAtenRegistry.implement(aten.slice_backward.default, compile_safe=True)

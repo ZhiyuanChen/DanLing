@@ -493,6 +493,10 @@ views retain both their storage aliases and each sample's actual source and
 target geometry, including when the ragged topology changes. Leaf and saved
 tensor mutation checks follow native PyTorch rules.
 
+Selecting, slicing or narrowing a ragged axis can gather disjoint rows into
+new packed storage. These gathered subsets support gradients and reject
+in-place writes on the NestedTensor. Use `subset.clone()` for a writable copy.
+
 An in-place view mutation inside an Inductor-compiled call can fail in
 PyTorch's tensor-subclass mutation bookkeeping. The same saved-stride error
 is reproducible without DanLing using an ordinary traceable wrapper subclass.

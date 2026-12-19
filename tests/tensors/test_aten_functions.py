@@ -1824,6 +1824,21 @@ class TestIndexingOps:
                 actual_gradients = actual_gradients[0].unbind()
             torch.testing.assert_close(actual_gradients, expected_gradients)
 
+    @pytest.mark.parametrize(
+        "subset",
+        [lambda x: x.select(1, 0), lambda x: x[:, 0], lambda x: x[:, 1:], lambda x: x.narrow(1, 0, 1)],
+        ids=["select", "index", "slice", "narrow"],
+    )
+    def test_ragged_subset_mutation(self, device, subset):
+        parts = [torch.ones(m, n, device=device, requires_grad=True) for m, n in ((2, 3), (4, 5))]
+        source = NT(parts, ragged_dims=(0, 1)) * 1.0
+        selected = subset(source)
+        with pytest.raises(RuntimeError, match="in place"):
+            selected.mul_(2)
+        selected.clone().mul_(2)
+        torch.testing.assert_close(source.unbind(), parts)
+        torch.testing.assert_close(torch.autograd.grad(source.square().sum(), parts), [2 * part for part in parts])
+
     @pytest.mark.parametrize("dim,index", [(1, 1), (2, -1)])
     def test_compiled_ragged_select(self, device, dim, index):
         def select(value):
