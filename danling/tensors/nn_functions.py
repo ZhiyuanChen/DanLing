@@ -71,6 +71,7 @@ from .ops import (
     NestedTensorFuncRegistry,
     _aligned_values,
     _batch_leading_valid_mask_from_sizes,
+    _batch_size,
     _bind_fn,
     _check_execution_guard,
     _compile_unsupported,
@@ -443,7 +444,124 @@ NN_ACTIVATION_OPS: list[Callable[..., Tensor]] = [
 # Attention
 
 
+def _attention_inputs(
+    query: NestedTensor, key: NestedTensor | Tensor, value: NestedTensor | Tensor, *, batch_first: bool
+) -> tuple[Tensor, Tensor, Tensor]:
+    r"""Use zero padding for projection and matmul, independent of display padding."""
+    from .nested_tensor import NestedTensor
+
+    def materialize(source):
+        if isinstance(source, NestedTensor):
+            if source.padding_value:
+                dense = source._materialize_batch_leading(0)
+                return dense if batch_first else dense.transpose(0, 1)
+            source = source.tensor
+        elif source.dim() < query.dim():
+            # Shared SDPA keys and values have no batch axis to move.
+            return source
+        return source if query.batch_first == batch_first else source.transpose(0, 1)
+
+    q = materialize(query)
+    k = q if key is query else materialize(key)
+    v = q if value is query else k if value is key else materialize(value)
+    return q, k, v
+
+
+def _broadcast_sdpa_heads(query: NestedTensor, key: Tensor, value: Tensor) -> tuple[NestedTensor, Tensor, Tensor]:
+    r"""Expand singleton heads within each sample before padding hides their widths."""
+    from .nested_tensor import NestedTensor
+
+    def counts(source):
+        if isinstance(source, NestedTensor):
+            return source._physical_shape[:, 0]
+        head_dim = 1 if source.ndim == 4 and query.batch_first else 0
+        width = source.size(head_dim) if source.ndim >= 3 else 1
+        return torch.full_like(query._physical_shape[:, 0], width)
+
+    q, k, v = counts(query), counts(key), counts(value)
+    heads = torch.where(q == 1, k, q)
+    heads = torch.where(heads == 1, v, heads)
+
+    def expand(source, widths):
+        if torch.equal(widths, heads):
+            return source
+        if ((widths != 1) & (widths != heads)).any():
+            raise RuntimeError("SDPA head counts must broadcast for each sample")
+        if not isinstance(source, NestedTensor):
+            return source
+        lengths = source._physical_shape[:, 1]
+        # Derive coordinates from CPU lengths, avoiding a device nonzero on the padded canvas.
+        rows = int((heads * lengths).sum())
+        placeholder = source.values().new_empty(()).expand(rows, source.size(-1))
+        layout = source.packed_with_rectangular_lengths(placeholder, heads, lengths)
+        batch, head, position, _ = layout._packed_dense_index()
+        head = torch.where(widths.to(source.device)[batch] == 1, 0, head)
+        values = source._materialize_batch_leading(0)[batch, head, position]
+        return layout.packed_like(values)
+
+    expanded_key = expand(key, k)
+    return expand(query, q), expanded_key, expanded_key if value is key else expand(value, v)
+
+
+def _nested_sdpa_mask(
+    mask: NestedTensor,
+    query: NestedTensor,
+    key: NestedTensor | Tensor,
+    query_tensor: Tensor,
+    key_tensor: Tensor,
+    *,
+    enable_gqa: bool,
+) -> Tensor:
+    r"""Broadcast singleton mask axes within each sample, excluding the batch axis."""
+    from .nested_tensor import NestedTensor
+
+    # Use the batch-leading key layout even for a dense sequence-first key.
+    # Ordinary attention broadcasts Q and K heads, while GQA uses Q heads.
+    q_sizes = query._physical_shape
+    if isinstance(key, NestedTensor):
+        k_sizes = key._physical_shape
+    else:
+        key_shape = key_tensor.shape[-q_sizes.size(1) :]
+        k_sizes = q_sizes.new_tensor(key_shape).expand(q_sizes.size(0), -1)
+    prefix = query_tensor.shape[1:-2]
+    heads = q_sizes[:, :-2]
+    if not enable_gqa:
+        prefix = torch.broadcast_shapes(query_tensor.shape[:-2], key_tensor.shape[:-2])[1:]
+        key_heads = k_sizes[:, :-2]
+        # Shared keys can omit leading dimensions.
+        if key_heads.size(1) < heads.size(1):
+            key_heads = F.pad(key_heads, (heads.size(1) - key_heads.size(1), 0), value=1)
+        heads = torch.where(heads == 1, key_heads, heads)
+    score_shape = (*prefix, query_tensor.size(-2), key_tensor.size(-2))
+    sizes = mask._physical_shape
+    shift = len(score_shape) - sizes.size(1)
+    if shift < 0:
+        raise RuntimeError("SDPA mask has more dimensions than the attention scores")
+    scores = torch.cat((heads, q_sizes[:, -2:-1], k_sizes[:, -2:-1]), dim=1)[:, shift:]
+    if ((sizes != 1) & (sizes != scores)).any():
+        raise RuntimeError("SDPA mask must broadcast to the attention scores for each sample")
+
+    dense = mask._materialize_batch_leading(0) if mask.padding_value else mask.tensor.movedim(_get_batch_dim(mask), 0)
+    # Globally singleton dimensions can broadcast directly in SDPA. Only
+    # mixed widths need an explicit expansion across the padded batch.
+    for dim, extent in enumerate(score_shape[shift:]):
+        axis = dim + 1
+        if dense.size(axis) == 1:
+            continue
+        if extent != dense.size(axis):
+            padding = (0, 0) * (dense.dim() - axis - 1) + (0, extent - dense.size(axis))
+            dense = F.pad(dense, padding)
+        singleton = (sizes[:, dim] == 1) & (scores[:, dim] > 1)
+        if singleton.any():
+            expand = singleton.to(mask.device).view(-1, *((1,) * (dense.dim() - 1)))
+            dense = torch.where(expand, dense.narrow(axis, 0, 1), dense)
+    for _ in range(shift):
+        dense = dense.unsqueeze(1)
+    return dense
+
+
 def _build_sdpa_mask(
+    query: NestedTensor,
     key: NestedTensor | Tensor,
     attn_mask: NestedTensor | Tensor | None,
     is_causal: bool,
@@ -463,63 +581,47 @@ def _build_sdpa_mask(
     """
     from .nested_tensor import NestedTensor
 
-    # 1. Build key padding mask from NestedTensor structure
-    key_attn_mask = None
+    # Structural and causal masks use True for visible keys.
+    combined = None
     if isinstance(key, NestedTensor):
         key_mask = _nested_attention_valid_mask(key, key_tensor)
-        if enable_gqa and _is_native_attention_layout(key) and key_mask.dim() == 3:
-            # Native layout has a static head axis, so validity is shared over
-            # every key head. Broadcast one mask to all query heads in GQA.
-            key_mask = key_mask[:, :1, :]
+        if enable_gqa and key_mask.dim() >= 3 and key_tensor.size(-3) != query_tensor.size(-3):
+            # Key lengths are shared across each sample's heads regardless of
+            # which axis was chosen for packing equal-length samples.
+            key_mask = key_mask[..., :1, :]
+        combined = key_mask.unsqueeze(-2)
+        while combined.dim() < query_tensor.dim():
+            combined = combined.unsqueeze(1)
 
-        # Expand to match SDPA score dimensions (batch/head..., T_q, T_k).
-        # Key mask is (..., T_k) -> (..., 1, T_k).
-        target_ndim = query_tensor.dim()
-        while key_mask.dim() < target_ndim - 1:
-            key_mask = key_mask.unsqueeze(1)
-        key_attn_mask = key_mask.unsqueeze(-2)
-        while key_attn_mask.dim() < target_ndim:
-            key_attn_mask = key_attn_mask.unsqueeze(1)
-
-    # 2. Process user-provided attn_mask
-    user_mask = None
-    if attn_mask is not None:
-        if isinstance(attn_mask, NestedTensor):
-            user_mask = attn_mask.tensor
-        else:
-            user_mask = attn_mask
-
-    # 3. Handle is_causal + mask conflict (can't pass both to SDPA)
-    causal_mask = None
-    if is_causal and (key_attn_mask is not None or user_mask is not None):
+    if is_causal and (combined is not None or attn_mask is not None):
         q_len = query_tensor.size(-2)
         k_len = key_tensor.size(-2)
-        causal_mask = torch.ones(q_len, k_len, dtype=torch.bool, device=query_tensor.device).tril()
-        is_causal = False  # handled explicitly via the mask
+        causal = torch.ones(q_len, k_len, dtype=torch.bool, device=query_tensor.device).tril()
+        combined = causal if combined is None else combined & causal
+        is_causal = False
 
-    # 4. Combine all masks (all in True=attend convention)
-    combined = None
-    for m in [key_attn_mask, user_mask, causal_mask]:
-        if m is None:
-            continue
+    if isinstance(attn_mask, NestedTensor):
+        attn_mask = _nested_sdpa_mask(attn_mask, query, key, query_tensor, key_tensor, enable_gqa=enable_gqa)
+
+    if attn_mask is not None:
+        # A discarded query row still participates in the backward matmul.
+        if attn_mask.is_floating_point():
+            valid = _nested_attention_valid_mask(query, query_tensor).unsqueeze(-1)
+            combined = valid if combined is None else combined & valid
         if combined is None:
-            combined = m
-        elif combined.dtype == torch.bool and m.dtype == torch.bool:
-            combined = combined & m
+            combined = attn_mask
+        elif attn_mask.dtype == torch.bool:
+            combined = combined & attn_mask
         else:
-            # Mixed bool/float: convert bool to float (-inf for masked)
-            if combined.dtype == torch.bool:
-                combined = torch.where(
-                    combined,
-                    torch.zeros((), device=combined.device),
-                    torch.tensor(float("-inf"), device=combined.device),
-                )
-            if m.dtype == torch.bool:
-                m = torch.where(m, torch.zeros((), device=m.device), torch.tensor(float("-inf"), device=m.device))
-            combined = combined + m
+            # Masked positions must ignore even nonfinite padding biases.
+            combined = attn_mask.masked_fill(~combined, float("-inf"))
 
-    # Floating SDPA masks must match the query dtype.
-    if combined is not None and combined.is_floating_point() and combined.dtype != query_tensor.dtype:
+    # SDPA accepts FP32 biases even for low-precision queries.
+    if (
+        combined is not None
+        and combined.is_floating_point()
+        and combined.dtype not in (torch.float32, query_tensor.dtype)
+    ):
         combined = combined.to(query_tensor.dtype)
 
     return combined, is_causal
@@ -1545,25 +1647,43 @@ def multi_head_attention_forward(
             "only the packed self-attention fast path is compile-safe",
         )
 
-    # Materialize padded tensors
-    q_padded = query.tensor
-    k_padded = key.tensor if isinstance(key, NestedTensor) else key
-    v_padded = value.tensor if isinstance(value, NestedTensor) else value
+    q_padded, k_padded, v_padded = _attention_inputs(query, key, value, batch_first=False)
 
-    # Transpose to (T, B, E) — F.multi_head_attention_forward always expects this layout
-    if query.batch_first:
-        q_padded = q_padded.transpose(0, 1)
-        if isinstance(k_padded, Tensor) and k_padded.dim() == 3:
-            k_padded = k_padded.transpose(0, 1)
-        if isinstance(v_padded, Tensor) and v_padded.dim() == 3:
-            v_padded = v_padded.transpose(0, 1)
+    # Padded queries are discarded only after softmax. Clear their masks first
+    # so a fully masked padding row cannot poison the projection gradients.
+    query_padding = None
+    if not dense_query and (query._physical_shape[:, 0] < q_padded.size(0)).any():
+        query_padding = ~_nested_sequence_valid_mask(query)
+        if key_padding_mask is not None:
+            key_padding_mask = key_padding_mask.masked_fill(query_padding.all(1, keepdim=True), 0)
+
+    key_padding = query_padding if key is query else None
+    if isinstance(key, NestedTensor) and key is not query and (key._physical_shape[:, 0] < k_padded.size(0)).any():
+        key_padding = ~_nested_sequence_valid_mask(key)
+    if attn_mask is not None and (query_padding is not None or key_padding is not None):
+        batch = _batch_size(query)
+        if attn_mask.ndim == 2:
+            attn_mask = attn_mask.expand(batch, num_heads, -1, -1)
+        else:
+            attn_mask = attn_mask.unflatten(0, (batch, num_heads))
+        attn_mask = attn_mask.clone(memory_format=torch.contiguous_format)
+        if query_padding is not None:
+            attn_mask.masked_fill_(query_padding[:, None, :, None], 0)
+        if key_padding is not None and attn_mask.is_floating_point():
+            attn_mask.masked_fill_(key_padding[:, None, None, :], 0)
+        attn_mask = attn_mask.flatten(0, 1)
 
     # Structural padding cannot become visible through an explicit user mask.
     # PyTorch convention: True=ignore; floating masks use additive -inf.
     active = None
     if isinstance(key, NestedTensor):
-        structural_mask = ~_nested_sequence_valid_mask(key)
-        if key_padding_mask is None:
+        # Retain a neutral padding mask for equal lengths too. Otherwise MHA
+        # can drop an explicit causal mask before appending bias or zero keys.
+        structural_mask = ~_nested_sequence_valid_mask(key) if key_padding is None else key_padding
+        if key_padding_mask is None and attn_mask is not None and attn_mask.is_floating_point():
+            key_padding_mask = torch.zeros_like(structural_mask, dtype=attn_mask.dtype)
+            key_padding_mask.masked_fill_(structural_mask, -torch.inf)
+        elif key_padding_mask is None:
             key_padding_mask = structural_mask
         elif key_padding_mask.dtype == torch.bool:
             key_padding_mask = key_padding_mask | structural_mask
@@ -1574,7 +1694,7 @@ def multi_head_attention_forward(
         # rows into NaNs, including in the shared projection gradients.
         if need_weights and k_padded.size(0) and bias_k is None and not add_zero_attn:
             nonempty = key._physical_shape[:, 0].nonzero().flatten()
-            if nonempty.numel() < len(key):
+            if nonempty.numel() < _batch_size(key):
                 active = nonempty.to(query.device)
                 q_padded = q_padded.index_select(1, active)
                 k_padded = k_padded.index_select(1, active)
@@ -1582,7 +1702,7 @@ def multi_head_attention_forward(
                 key_padding_mask = key_padding_mask.index_select(0, active)
 
                 def select_heads(tensor):
-                    return tensor.unflatten(0, (len(key), num_heads)).index_select(0, active).flatten(0, 1)
+                    return tensor.unflatten(0, (_batch_size(key), num_heads)).index_select(0, active).flatten(0, 1)
 
                 if attn_mask is not None and attn_mask.ndim == 3:
                     attn_mask = select_heads(attn_mask)
@@ -1623,8 +1743,13 @@ def multi_head_attention_forward(
     if active is not None:
         # Native attention over zero keys gives zero context before projection.
         empty = output.new_zeros(()) if out_proj_bias is None else out_proj_bias.to(output)
-        output = empty.expand(output.size(0), len(query), output.size(2)).index_copy(1, active, output)
-        weights = weights.new_zeros((len(query), *weights.shape[1:])).index_copy(0, active, weights)
+        output = empty.expand(output.size(0), _batch_size(query), output.size(2)).index_copy(1, active, output)
+        weights = weights.new_zeros((_batch_size(query), *weights.shape[1:])).index_copy(0, active, weights)
+
+    if need_weights and query_padding is not None:
+        if not average_attn_weights:
+            query_padding = query_padding.unsqueeze(1)
+        weights = weights.masked_fill(query_padding.unsqueeze(-1), 0)
 
     # Transpose back to match query's batch_first convention
     if query.batch_first:
@@ -1708,6 +1833,13 @@ def scaled_dot_product_attention(
             f"query.batch_first={query.batch_first}, value.batch_first={value.batch_first}. "
             "Use the same batch_first setting for query, key, and value."
         )
+
+    # A sequence-first dense [S, B, D] operand carries its length on axis zero.
+    def dense_length(source):
+        if not query.batch_first and source.ndim == query.ndim == 3:
+            return source.size(0)
+        return source.size(-2)
+
     if isinstance(key, NestedTensor) and isinstance(value, NestedTensor):
         if key._physical_shape.size(1) != value._physical_shape.size(1):
             raise ValueError("SDPA key and value ranks must match")
@@ -1719,15 +1851,15 @@ def scaled_dot_product_attention(
         )
     elif isinstance(key, NestedTensor):
         torch._assert_async(
-            (key._physical_shape[:, -2] == value.shape[-2]).all(),
+            (key._physical_shape[:, -2] == dense_length(value)).all(),
             "SDPA key and value sequence lengths must match for every sample",
         )
     elif isinstance(value, NestedTensor):
         torch._assert_async(
-            (value._physical_shape[:, -2] == key.shape[-2]).all(),
+            (value._physical_shape[:, -2] == dense_length(key)).all(),
             "SDPA key and value sequence lengths must match for every sample",
         )
-    elif key.shape[-2] != value.shape[-2]:
+    elif dense_length(key) != dense_length(value):
         raise ValueError("SDPA key and value sequence lengths must match")
     if isinstance(attn_mask, NestedTensor) and len(query) != len(attn_mask):
         raise ValueError(
@@ -1805,27 +1937,23 @@ def scaled_dot_product_attention(
             "only the native/flex packed attention paths are compile-safe",
         )
 
-    # Fallback: pad-based SDPA
-    q_padded = query.tensor
-    k_padded = key.tensor if isinstance(key, NestedTensor) else key
-    v_padded = value.tensor if isinstance(value, NestedTensor) else value
-    user_attn_mask: NestedTensor | Tensor | None = (
-        attn_mask.tensor if isinstance(attn_mask, NestedTensor) else attn_mask
-    )
-
-    # Normalize to batch-leading layout for SDPA fallback and mask broadcast.
-    if not query.batch_first:
-        if q_padded.dim() >= 2:
-            q_padded = q_padded.transpose(0, 1)
-        if isinstance(k_padded, Tensor) and k_padded.dim() >= 2:
-            k_padded = k_padded.transpose(0, 1)
-        if isinstance(v_padded, Tensor) and v_padded.dim() >= 2:
-            v_padded = v_padded.transpose(0, 1)
-        if isinstance(user_attn_mask, Tensor) and user_attn_mask.dim() >= 3:
-            user_attn_mask = user_attn_mask.transpose(0, 1)
-
+    if (
+        not enable_gqa
+        and query.ndim == 4
+        and all(not isinstance(x, NestedTensor) or x.ndim == 4 for x in (key, value))
+        and any(isinstance(x, NestedTensor) and 0 in x._ragged_dims for x in (query, key, value))
+    ):
+        query, key, value = _broadcast_sdpa_heads(query, key, value)
+    q_padded, k_padded, v_padded = _attention_inputs(query, key, value, batch_first=True)
+    if (
+        not query.batch_first
+        and isinstance(attn_mask, Tensor)
+        and not isinstance(attn_mask, NestedTensor)
+        and attn_mask.dim() == query.dim()
+    ):
+        attn_mask = attn_mask.transpose(0, 1)
     combined_mask, is_causal = _build_sdpa_mask(
-        key, user_attn_mask, is_causal, q_padded, k_padded, enable_gqa=enable_gqa
+        query, key, attn_mask, is_causal, q_padded, k_padded, enable_gqa=enable_gqa
     )
     if (
         combined_mask is not None

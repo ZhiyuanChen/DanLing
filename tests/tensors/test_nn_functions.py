@@ -2029,6 +2029,48 @@ class TestMultiHeadAttentionForward:
             torch.autograd.grad(sum(part.square().sum() for part in expected), inputs),
         )
 
+    @pytest.mark.parametrize("per_head", [False, True])
+    def test_padded_query_gradients(self, device, per_head):
+        model = nn.MultiheadAttention(4, 2, batch_first=True, device=device)
+        parts = [torch.randn(n, 4, device=device, requires_grad=True) for n in (0, 1, 2)]
+        source = NT(parts)
+        mask = ~torch.eye(2, dtype=torch.bool, device=device)
+        attn_mask = mask.expand(len(parts) * model.num_heads, -1, -1) if per_head else mask
+        output, weights = model(source, source, source, attn_mask=attn_mask, average_attn_weights=not per_head)
+        expected = tuple(model(x, x, x, attn_mask=mask[: len(x), : len(x)])[0] for x in parts)
+        torch.testing.assert_close(output.unbind(), expected)
+        torch.testing.assert_close(weights[1, ..., 1, :], torch.zeros_like(weights[1, ..., 1, :]))
+        inputs = (*parts, *model.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().square().sum(), inputs),
+            torch.autograd.grad(sum(x.square().sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    @pytest.mark.parametrize("need_weights", [False, True])
+    def test_nonfinite_padding(self, device, need_weights):
+        model = nn.MultiheadAttention(4, 2, batch_first=True, device=device)
+        parts = [torch.randn(n, 4, device=device, requires_grad=True) for n in (1, 2)]
+        source = NT(parts, padding_value=torch.nan)
+        mask = torch.zeros(4, 2, 2, device=device)
+        mask[:2, 1, :] = torch.nan
+        mask[:2, :, 1] = torch.inf
+        mask.requires_grad_()
+        output, _ = model(source, source, source, attn_mask=mask, need_weights=need_weights)
+        expected = tuple(
+            model(x, x, x, attn_mask=m[:, : len(x), : len(x)], need_weights=need_weights)[0]
+            for x, m in zip(parts, mask.chunk(2))
+        )
+        torch.testing.assert_close(output.unbind(), expected)
+        inputs = (*parts, mask, *model.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
     @pytest.mark.parametrize("batch_first", [True, False])
     def test_dense_query_empty_batch(self, device, batch_first):
         model = nn.MultiheadAttention(8, 2, batch_first=batch_first).to(device).train()
@@ -2480,26 +2522,26 @@ class TestMultiHeadAttentionForward:
         )
 
     @pytest.mark.parametrize("batch_first", [True, False])
-    @pytest.mark.parametrize("add_zero_attn", [False, True])
-    def test_causal_mask_derivatives(self, device, batch_first, add_zero_attn):
+    @pytest.mark.parametrize("add_zero_attn,lengths", [(False, (3, 5)), (True, (3, 5)), (True, (5, 5))])
+    def test_causal_mask_derivatives(self, device, batch_first, add_zero_attn, lengths):
         model = (
             nn.MultiheadAttention(8, 2, dropout=0.0, batch_first=batch_first, add_zero_attn=add_zero_attn)
             .to(device)
             .train()
         )
         reference = deepcopy(model)
-        parts = [torch.randn(length, 8, device=device, requires_grad=True) for length in (3, 5)]
+        parts = [torch.randn(length, 8, device=device, requires_grad=True) for length in lengths]
         references = [part.detach().clone().requires_grad_() for part in parts]
         source = NT(parts, ragged_dims=(0,), batch_first=batch_first)
         padded = torch.nn.utils.rnn.pad_sequence(references, batch_first=batch_first)
         mask = torch.ones(5, 5, device=device, dtype=torch.bool).triu(1)
-        padding = torch.arange(5, device=device).unsqueeze(0) >= torch.tensor([3, 5], device=device).unsqueeze(1)
+        padding = torch.arange(5, device=device).unsqueeze(0) >= torch.tensor(lengths, device=device).unsqueeze(1)
         actual = model(source, source, source, attn_mask=mask, is_causal=True, need_weights=False)[0]
         expected = reference(
             padded, padded, padded, key_padding_mask=padding, attn_mask=mask, is_causal=True, need_weights=False
         )[0]
         expected = expected if batch_first else expected.transpose(0, 1)
-        expected_values = torch.cat([expected[i, :length] for i, length in enumerate((3, 5))])
+        expected_values = torch.cat([expected[i, :length] for i, length in enumerate(lengths)])
         torch.testing.assert_close(actual.values(), expected_values, atol=1e-5, rtol=1e-5)
         probe = torch.randn_like(expected_values)
         torch.testing.assert_close(
@@ -3781,10 +3823,161 @@ class TestScaledDotProductAttention:
 
         output = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0)
         reference = NT(
-            [F.scaled_dot_product_attention(q, k, v, dropout_p=0.0) for q, k, v in zip(query, key, value)],
+            [
+                F.scaled_dot_product_attention(q, k, v, dropout_p=0.0)
+                for q, k, v in zip(query_elems, key_elems, value_elems)
+            ],
             **reference_options(query),
         )
         assert_close(output, reference, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("batch_first", [True, False])
+    @pytest.mark.parametrize("heads", [2, 3])
+    @pytest.mark.parametrize("additive", [True, False])
+    def test_shared_head_masks(self, device, batch_first, heads, additive):
+        parts = [torch.randn(heads, n, 4, device=device, requires_grad=True) for n in (2, 3)]
+        masks = [torch.eye(2, dtype=torch.bool, device=device), torch.ones(3, 3, dtype=torch.bool, device=device)]
+        if additive:
+            masks = [torch.zeros_like(m, dtype=torch.float).masked_fill(~m, -torch.inf) for m in masks]
+        source = NT(parts, batch_first=batch_first)
+        mask = NT(masks, batch_first=batch_first, padding_value=torch.inf if additive else False)
+        output = F.scaled_dot_product_attention(source, source, source, attn_mask=mask)
+        expected = tuple(F.scaled_dot_product_attention(x, x, x, attn_mask=m) for x, m in zip(parts, masks))
+        torch.testing.assert_close(output.unbind(0 if batch_first else 1), expected, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), parts),
+            torch.autograd.grad(sum(x.sum() for x in expected), parts),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    @pytest.mark.parametrize("batch_first", [True, False])
+    @pytest.mark.parametrize("additive", [True, False])
+    def test_mask_broadcast(self, device, batch_first, additive):
+        parts = [torch.randn(2, n, 4, device=device, requires_grad=True) for n in (3, 2)]
+        shapes = [(1, 1, 3), (2, 2, 1)]
+        if additive:
+            masks = [torch.randn(shape, device=device, requires_grad=True) for shape in shapes]
+        else:
+            masks = [torch.ones(shape, dtype=torch.bool, device=device) for shape in shapes]
+        source = NT(parts, batch_first=batch_first)
+        mask = NT(masks, batch_first=batch_first, padding_value=torch.inf if additive else True)
+        output = F.scaled_dot_product_attention(source, source, source, attn_mask=mask)
+        expected = tuple(F.scaled_dot_product_attention(x, x, x, attn_mask=m) for x, m in zip(parts, masks))
+        torch.testing.assert_close(output.unbind(0 if batch_first else 1), expected, atol=1e-5, rtol=1e-5)
+        inputs = parts + masks if additive else parts
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    def test_nonfinite_padding(self, device):
+        parts = [torch.randn(2, n, 4, device=device, requires_grad=True) for n in (1, 2)]
+        source = NT(parts, padding_value=torch.inf)
+        mask = torch.zeros(2, 1, 2, 2, device=device)
+        mask[0, :, 1, :] = torch.nan
+        mask[0, :, :, 1] = torch.inf
+        mask.requires_grad_()
+        output = F.scaled_dot_product_attention(source, source, source, attn_mask=mask)
+        expected = tuple(
+            F.scaled_dot_product_attention(x, x, x, attn_mask=m[:, : x.size(1), : x.size(1)])
+            for x, m in zip(parts, mask)
+        )
+        torch.testing.assert_close(output.unbind(), expected, atol=1e-5, rtol=1e-5)
+        inputs = (*parts, mask)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    @pytest.mark.parametrize("query_heads,enable_gqa", [(1, False), (4, True)])
+    def test_mask_head_broadcast(self, device, query_heads, enable_gqa):
+        queries = [torch.randn(query_heads, n, 4, device=device, requires_grad=True) for n in (2, 3)]
+        keys = [torch.randn(2, n, 4, device=device, requires_grad=True) for n in ((5, 5) if enable_gqa else (3, 5))]
+        masks = [
+            torch.randn(max(query_heads, 2), q.size(1), k.size(1), device=device, requires_grad=True)
+            for q, k in zip(queries, keys)
+        ]
+        key = NT(keys)
+        output = F.scaled_dot_product_attention(NT(queries), key, key, attn_mask=NT(masks), enable_gqa=enable_gqa)
+        expected = tuple(
+            F.scaled_dot_product_attention(q, k, k, attn_mask=m, enable_gqa=enable_gqa)
+            for q, k, m in zip(queries, keys, masks)
+        )
+        torch.testing.assert_close(output.unbind(), expected, atol=1e-5, rtol=1e-5)
+        inputs = queries + keys + masks
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    @pytest.mark.parametrize("query_heads,key_heads", [((1, 1), (2, 2)), ((2, 1), (1, 2))])
+    def test_ragged_head_broadcast(self, device, query_heads, key_heads):
+        queries = [torch.randn(h, 3, 4, device=device, requires_grad=True) for h in query_heads]
+        keys = [torch.randn(h, n, 4, device=device, requires_grad=True) for h, n in zip(key_heads, (3, 5))]
+        masks = [torch.randn(2, 3, n, device=device, requires_grad=True) for n in (3, 5)]
+        key = NT(keys)
+        output = F.scaled_dot_product_attention(NT(queries), key, key, attn_mask=NT(masks))
+        expected = tuple(F.scaled_dot_product_attention(q, k, k, attn_mask=m) for q, k, m in zip(queries, keys, masks))
+        torch.testing.assert_close(output.unbind(), expected, atol=1e-5, rtol=1e-5)
+        inputs = queries + keys + masks
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    def test_nonleading_shared_keys(self, device):
+        queries = [torch.randn(2, n, 4, device=device, requires_grad=True) for n in (1, 2)]
+        key = torch.randn(2, 2, 4, device=device, requires_grad=True)
+        mask = torch.randn(2, 2, 2, device=device, requires_grad=True)
+        output = F.scaled_dot_product_attention(NT(queries, batch_first=False), key, key, attn_mask=mask)
+        expected = tuple(F.scaled_dot_product_attention(q, key, key, attn_mask=mask[:, : q.size(1)]) for q in queries)
+        torch.testing.assert_close(output.unbind(1), expected, atol=1e-5, rtol=1e-5)
+        inputs = [*queries, key, mask]
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), inputs),
+            torch.autograd.grad(sum(x.sum() for x in expected), inputs),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    @pytest.mark.parametrize("nested", [None, "key", "value"])
+    def test_nonleading_dense_keys(self, device, nested):
+        queries = [torch.randn(n, 4, device=device) for n in (2, 3)]
+        key = torch.randn(5, 2, 4, device=device)
+        packed = NT(key.unbind(1), batch_first=False)
+        masks = [torch.randn(n, 5, device=device) for n in (2, 3)]
+        output = F.scaled_dot_product_attention(
+            NT(queries, batch_first=False),
+            packed if nested == "key" else key,
+            packed if nested == "value" else key,
+            attn_mask=NT(masks, batch_first=False),
+        )
+        expected = tuple(
+            F.scaled_dot_product_attention(q, k, k, attn_mask=m) for q, k, m in zip(queries, key.unbind(1), masks)
+        )
+        torch.testing.assert_close(output.unbind(1), expected, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("dtype,offset", [(torch.float16, 4096.0), (torch.bfloat16, 256.0)])
+    def test_float_mask_precision(self, device, dtype, offset):
+        queries = [torch.zeros(1, n, 4, device=device, dtype=dtype) for n in (1, 2)]
+        key = torch.zeros(1, 2, 4, device=device, dtype=dtype)
+        value = torch.stack((key[:, 0], key[:, 1] + 1), dim=1)
+        mask = torch.tensor([[offset, offset + 1]], device=device, requires_grad=True)
+        output = F.scaled_dot_product_attention(NT(queries), NT([key, key]), NT([value, value]), attn_mask=mask)
+        expected = tuple(F.scaled_dot_product_attention(q, key, value, attn_mask=mask) for q in queries)
+        torch.testing.assert_close(output.unbind(), expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), mask), torch.autograd.grad(sum(x.sum() for x in expected), mask)
+        )
 
     def test_nonleading_nested_mask(self):
         device = torch.device("cpu")
