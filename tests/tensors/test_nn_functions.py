@@ -497,6 +497,19 @@ class TestClassificationLosses:
         )
         assert_close(output, reference, atol=1e-6, rtol=1e-6)
 
+    @pytest.mark.parametrize("loss", [F.multi_margin_loss, F.multilabel_margin_loss, F.multilabel_soft_margin_loss])
+    def test_margin_target_order(self, device, loss):
+        parts = [torch.randn(n, m, 3, device=device, requires_grad=True) for n, m in ((2, 3), (3, 2))]
+        labels = [torch.randint(3, x.shape[:2], device=device) for x in parts]
+        if loss is F.multilabel_margin_loss:
+            labels = [F.pad(t.unsqueeze(-1), (0, 2), value=-1) for t in labels]
+        elif loss is F.multilabel_soft_margin_loss:
+            labels = [F.one_hot(t, 3).float() for t in labels]
+        actual = loss(NT(parts), NT(labels, ragged_dims=(1, 0)), reduction="sum")
+        expected = sum(loss(x.flatten(0, 1), y.flatten(0, 1), reduction="sum") for x, y in zip(parts, labels))
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, parts), torch.autograd.grad(expected, parts))
+
     def test_multi_margin_loss(self, device, float_dtype):
         inp = NT(
             [
@@ -561,11 +574,54 @@ class TestClassificationLosses:
         targets = NT(
             [torch.tensor([0, 1], device=device, dtype=torch.long), torch.tensor([1], device=device, dtype=torch.long)]
         )
-        output = F.nll_loss(log_probs, targets, reduction="sum")
+        output = F.nll_loss(log_probs.movedim(-1, 1), targets, reduction="sum")
         reference_input = torch.cat(tuple(logits), dim=0)
         reference_target = torch.cat(tuple(targets), dim=0)
         reference = F.nll_loss(reference_input.log_softmax(dim=-1), reference_target, reduction="sum")
         assert_close(output, reference)
+
+    @pytest.mark.parametrize("loss", [F.nll_loss, F.cross_entropy])
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    def test_scalar_labels(self, device, loss, backend, isolated_compiler):
+        values = torch.randn(2, 3, device=device).log_softmax(1).requires_grad_()
+        labels = torch.tensor([0, 1], device=device)
+        scores = NT(values.unbind(), ragged_dims=(), batch_first=False)
+        targets = NT(labels.unbind(), ragged_dims=(), batch_first=False)
+        run = loss if backend is None else torch.compile(loss, backend=backend, fullgraph=True)
+        actual = run(scores, targets, reduction="sum")
+        expected = loss(values, labels, reduction="sum")
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, values), torch.autograd.grad(expected, values))
+
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    @pytest.mark.parametrize("batch_first,classes", [(True, 2), (False, 3)])
+    def test_nll_transposed_classes(self, device, backend, batch_first, classes, isolated_compiler):
+        parts = [torch.randn(n, 2, classes, device=device).log_softmax(-1).requires_grad_() for n in (1, 3)]
+        labels = [torch.randint(classes, (2, n), device=device) for n in (1, 3)]
+        scores = NT(parts, ragged_dims=(0,), batch_first=batch_first).transpose(1 if batch_first else 0, 3)
+        targets = NT(labels, ragged_dims=(1,))
+        loss = F.nll_loss if backend is None else torch.compile(F.nll_loss, backend=backend, fullgraph=True)
+        actual = loss(scores, targets if batch_first else targets.tensor, reduction="none")
+        expected = [
+            F.nll_loss(x.transpose(0, 2)[None].contiguous(), y[None], reduction="none")[0]
+            for x, y in zip(parts, labels)
+        ]
+        torch.testing.assert_close(actual.unbind(0), expected)
+        reference = sum(part.sum() for part in expected)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), parts), torch.autograd.grad(reference, parts))
+
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    def test_nll_permuted_labels(self, device, backend, isolated_compiler):
+        labels = [torch.tensor(rows, device=device) for rows in ([[0, 1, 2], [2, 1, 0]], [[1, 2], [0, 1], [1, 1]])]
+        parts = [torch.randn(3, *target.shape, device=device).log_softmax(0).requires_grad_() for target in labels]
+        scores = NT(parts, ragged_dims=(1, 2))
+        targets = NT(labels, ragged_dims=(1, 0))
+        loss = F.nll_loss if backend is None else torch.compile(F.nll_loss, backend=backend, fullgraph=True)
+        actual = loss(scores, targets)
+        expected = sum(F.nll_loss(x[None], y[None], reduction="sum") for x, y in zip(parts, labels))
+        expected = expected / sum(target.numel() for target in labels)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, parts), torch.autograd.grad(expected, parts))
 
     def test_soft_margin_loss(self, device, float_dtype):
         inp = nested_rand([(2, 3), (1, 3)], device, float_dtype)
@@ -600,6 +656,62 @@ class TestClassificationLosses:
             for i, part in enumerate(parts)
         )
         torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize(
+        "loss,argument",
+        [
+            (F.binary_cross_entropy, "weight"),
+            (F.binary_cross_entropy_with_logits, "weight"),
+            (F.binary_cross_entropy_with_logits, "pos_weight"),
+        ],
+    )
+    def test_transposed_binary_weights(self, device, loss, argument):
+        parts = [torch.rand(n, 3, 3, device=device, dtype=torch.double, requires_grad=True) for n in (2, 4)]
+        targets = [torch.rand_like(x, requires_grad=True) for x in parts]
+        kwargs = {argument: torch.tensor([0.2, 0.9, 2.5], device=device, dtype=torch.double), "reduction": "sum"}
+        actual = loss(NT(parts).transpose(-2, -1), NT(targets).transpose(-2, -1), **kwargs)
+        expected = sum(loss(x.mT, y.mT, **kwargs) for x, y in zip(parts, targets))
+        torch.testing.assert_close(actual, expected)
+        leaves = parts + targets
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves), torch.autograd.grad(expected, leaves))
+
+    @pytest.mark.parametrize("loss", [F.binary_cross_entropy, F.binary_cross_entropy_with_logits])
+    @pytest.mark.parametrize("nested_input", [False, True])
+    def test_packed_binary_operands(self, device, loss, nested_input):
+        parts = [torch.rand(n, 3, device=device, requires_grad=True) for n in (2, 4)]
+        labels = [torch.rand_like(x) for x in parts]
+        inputs = NT(parts) if nested_input else torch.cat(parts)
+        targets = torch.cat(labels) if nested_input else NT(labels)
+        weights = torch.arange(1.0, 7.0, device=device).unsqueeze(-1)
+        kwargs = {"weight" if loss is F.binary_cross_entropy else "pos_weight": weights}
+        actual = loss(inputs, targets, **kwargs)
+        expected = loss(torch.cat(parts), torch.cat(labels), **kwargs)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, parts), torch.autograd.grad(expected, parts))
+        with pytest.raises(ValueError):
+            loss(NT(parts), torch.cat(labels)[:, :1])
+
+    @pytest.mark.parametrize("loss", [F.binary_cross_entropy, F.binary_cross_entropy_with_logits])
+    def test_binary_label_mismatch(self, device, loss):
+        inputs = NT([torch.rand(n, 3, device=device) for n in (2, 4)])
+        targets = NT([torch.rand(n, 3, device=device) for n in (1, 4)])
+        with pytest.raises(RuntimeError, match="observation shapes must match"):
+            loss(inputs, targets)
+
+    @pytest.mark.parametrize("nested_scores", [False, True])
+    def test_nll_spatial_gradients(self, device, nested_scores):
+        scores = torch.randn(2, 3, 2, 3, 4, device=device).log_softmax(1).requires_grad_()
+        labels = torch.randint(3, (2, 2, 3, 4), device=device)
+        labels[0, 1] = -100
+        if nested_scores:
+            inputs = NT([scores[0, :, :1].movedim(0, -1), scores[1].movedim(0, -1)]).movedim(-1, 1)
+            actual = F.nll_loss(inputs, labels)
+        else:
+            targets = NT([labels[0, :1].mT, labels[1].mT]).transpose(-2, -1)
+            actual = F.nll_loss(scores, targets)
+        expected = F.nll_loss(scores, labels)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, scores), torch.autograd.grad(expected, scores))
 
 
 @pytest.mark.usefixtures("isolated_compiler")
@@ -3078,6 +3190,37 @@ class TestPixelShuffle:
 
 class TestRankingLosses:
 
+    @pytest.mark.parametrize(
+        "loss", [F.margin_ranking_loss, F.triplet_margin_loss, F.triplet_margin_with_distance_loss]
+    )
+    def test_ranking_operand_order(self, device, loss):
+        inputs = [torch.randn(n, m, 3, device=device, requires_grad=True) for n, m in ((2, 3), (3, 2))]
+        others = [torch.randn_like(x, requires_grad=True) for x in inputs]
+        third = [torch.randn_like(x).sign() for x in inputs]
+        actual = loss(NT(inputs), NT(others, ragged_dims=(1, 0)), NT(third), reduction="sum")
+        expected = sum(
+            loss(x.flatten(0, 1), y.flatten(0, 1), z.flatten(0, 1), reduction="sum")
+            for x, y, z in zip(inputs, others, third)
+        )
+        torch.testing.assert_close(actual, expected)
+        leaves = inputs + others
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves), torch.autograd.grad(expected, leaves))
+
+    def test_cosine_permuted_positions(self, device):
+        inputs = [torch.randn(n, m, 3, device=device, requires_grad=True) for n, m in ((2, 3), (3, 2))]
+        others = [torch.randn_like(x, requires_grad=True) for x in inputs]
+        labels = [torch.randint(2, x.shape[:2], device=device).mul(2).sub(1) for x in inputs]
+        actual = F.cosine_embedding_loss(
+            NT(inputs), NT(others, ragged_dims=(1, 0)), NT(labels, ragged_dims=(1, 0)), reduction="sum"
+        )
+        expected = sum(
+            F.cosine_embedding_loss(x.flatten(0, 1), y.flatten(0, 1), t.flatten(), reduction="sum")
+            for x, y, t in zip(inputs, others, labels)
+        )
+        torch.testing.assert_close(actual, expected)
+        leaves = inputs + others
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves), torch.autograd.grad(expected, leaves))
+
     def test_cosine_embedding_loss(self, device, float_dtype):
         x1 = nested_rand([(2, 3), (1, 3)], device, float_dtype)
         x2 = nested_rand([(2, 3), (1, 3)], device, float_dtype)
@@ -3155,6 +3298,28 @@ class TestRankingLosses:
 
 
 class TestRegressionLosses:
+
+    @pytest.mark.parametrize("loss", [F.binary_cross_entropy_with_logits, F.mse_loss, F.huber_loss])
+    def test_nested_weight_positions(self, device, loss):
+        inputs = torch.rand(2, 4, 3, device=device, requires_grad=True)
+        labels = torch.rand_like(inputs)
+        weights = [torch.rand(n, 3, device=device) for n in (2, 4)]
+        actual = loss(inputs, labels, weight=NT(weights), reduction="sum")
+        expected = sum(
+            loss(x[: len(w)], y[: len(w)], weight=w, reduction="sum") for x, y, w in zip(inputs, labels, weights)
+        )
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(expected, inputs))
+
+    def test_singleton_variance_axis(self, device):
+        parts = [torch.randn(n, 3, 4, device=device, requires_grad=True) for n in (2, 4)]
+        targets = [torch.randn_like(x) for x in parts]
+        variances = [(torch.rand(n, 1, 4, device=device) + 0.5).requires_grad_() for n in (2, 4)]
+        actual = F.gaussian_nll_loss(NT(parts), NT(targets), NT(variances))
+        expected = F.gaussian_nll_loss(torch.cat(parts), torch.cat(targets), torch.cat(variances))
+        torch.testing.assert_close(actual, expected)
+        leaves = parts + variances
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves), torch.autograd.grad(expected, leaves))
 
     def test_gaussian_nll_loss(self, device, float_dtype):
         pred = nested_rand([(2, 2), (1, 2)], device, float_dtype)
@@ -3252,6 +3417,24 @@ class TestRegressionLosses:
             F.gaussian_nll_loss(NT(parts), target, var=NT(torch.ones(1, 1), torch.ones(2, 1)))
         per_position = NT(torch.ones(2), torch.ones(1))
         torch.testing.assert_close(F.gaussian_nll_loss(NT(parts), target, var=per_position, reduction="sum"), actual)
+
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    def test_dense_variance_positions(self, device, backend, isolated_compiler):
+        parts = [torch.randn(n, 2, 3, device=device, requires_grad=True) for n in (2, 4)]
+        targets = [torch.randn_like(x, requires_grad=True) for x in parts]
+        variance = torch.rand(2, 4, 3, device=device) + 0.5
+        variance[0, 2:] = -1
+        variance.requires_grad_()
+        loss = F.gaussian_nll_loss
+        if backend is not None:
+            loss = torch.compile(loss, backend=backend, fullgraph=True)
+        actual = loss(NT(parts).transpose(-2, -1), NT(targets).transpose(-2, -1), variance, reduction="sum")
+        expected = sum(
+            F.gaussian_nll_loss(x.mT, y.mT, v[: len(x)], reduction="sum") for x, y, v in zip(parts, targets, variance)
+        )
+        torch.testing.assert_close(actual, expected)
+        leaves = parts + targets + [variance]
+        torch.testing.assert_close(torch.autograd.grad(actual, leaves), torch.autograd.grad(expected, leaves))
 
     def test_compiled_variance_gradients(self):
         parts = [torch.randn(2, 3, requires_grad=True), torch.randn(4, 3, requires_grad=True)]
@@ -4463,7 +4646,7 @@ class TestCrossEntropy:
         targets = NestedTensor(
             [torch.zeros(2, dtype=torch.long, device=device), torch.zeros(3, dtype=torch.long, device=device)]
         )
-        with pytest.raises(ValueError, match="static class axis"):
+        with pytest.raises(ValueError, match=r"movedim\(-1, 1\)"):
             F.cross_entropy(logits, targets)
 
     @pytest.mark.parametrize("probabilities", [False, True])
@@ -4525,12 +4708,12 @@ class TestCrossEntropy:
         with pytest.raises(ValueError, match="shapes must match"):
             F.cross_entropy(logits, targets[0], label_smoothing=0.1)
 
-    @pytest.mark.parametrize("classes", [3, 5])
-    @pytest.mark.parametrize("native_input", [False, True])
-    def test_probability_target_axes(self, device, classes, native_input):
+    @pytest.mark.parametrize("classes", [2, 3, 5])
+    @pytest.mark.parametrize("native_input,batch_first", [(False, True), (False, False), (True, True)])
+    def test_probability_target_axes(self, device, classes, native_input, batch_first):
 
-        # Classes and the static position axis coincide in one case: a wrong permutation
-        # then has a valid shape and must still be detected by values and both VJPs.
+        # The class count can match the batch size or a static position extent.
+        # Check both VJPs even when swapping axes would preserve the shape.
         elements = [
             torch.randn(*shape, classes, dtype=torch.float64, device=device).requires_grad_()
             for shape in [(2, 3, 3), (4, 2, 3)]
@@ -4544,6 +4727,8 @@ class TestCrossEntropy:
             dense = dense.softmax(1)
         dense.requires_grad_()
         logits, targets = (native, dense) if native_input else (dense, native)
+        if not batch_first:
+            targets = targets.transpose(0, 1)
         weights = torch.linspace(0.2, 1.1, classes, dtype=torch.float64, device=device)
         kwargs = {"weight": weights, "label_smoothing": 0.17, "reduction": "none"}
         leaves = elements + [dense]

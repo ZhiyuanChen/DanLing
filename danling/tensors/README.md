@@ -120,6 +120,23 @@ values and a single infinity, the mean has the sign of that infinity and the
 variance is NaN. Dense PyTorch's paired reductions can instead return a NaN
 mean depending on the device and reduction order.
 
+### Classification
+
+`F.cross_entropy` and `F.nll_loss` take classes on the first axis of each
+sample. Move the class axis of sequence scores before computing either loss.
+For `[B, T, C]` use `scores.movedim(-1, 1)`. For `[T, B, C]` use
+`scores.transpose(0, 2)`. Both forms take `[B, T]` integer labels. Dense
+labels are read only at valid positions. A nested label tensor can use a
+different packed order as long as its sample shapes match. Dense scores
+always follow PyTorch's `[B, C, ...]` layout, including when nested index
+or probability labels place the batch on the second axis.
+
+When a compiled training function returns both a differentiable nested score
+tensor and its loss, using only the loss in backward can fail on PyTorch
+2.14 development builds. AOTAutograd supplies a plain zero tensor for the
+unused subclass output. Return `scores.detach()` for metrics, or return the
+differentiable scores and compute the loss outside the compiled function.
+
 ### Categorical sampling
 
 Use `danling.distributions.Categorical` for NestedTensor parameters. It extends

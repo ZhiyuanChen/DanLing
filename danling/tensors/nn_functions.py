@@ -69,6 +69,7 @@ from .functions.pool3d import avg_pool3d as _avg_pool3d_handler
 from .functions.pool3d import max_pool3d as _max_pool3d_handler
 from .ops import (
     NestedTensorFuncRegistry,
+    _aligned_values,
     _batch_leading_valid_mask_from_sizes,
     _bind_fn,
     _check_execution_guard,
@@ -77,9 +78,11 @@ from .ops import (
     _empty_spatial,
     _ensure_nested_input,
     _ExecutionGuardKind,
+    _get_batch_dim,
     _is_compiling,
     _map_storage_pair,
     _map_storage_serial,
+    _packed_dense_values,
     _per_element_unsupported,
     _physical_to_values_dim,
     _run_layer_norm,
@@ -1931,7 +1934,6 @@ NN_LOSS_OPS_2 = [
     F.multi_margin_loss,
     F.multilabel_margin_loss,
     F.multilabel_soft_margin_loss,
-    F.nll_loss,
     F.poisson_nll_loss,
     F.smooth_l1_loss,
     F.soft_margin_loss,
@@ -1944,42 +1946,7 @@ NN_LOSS_OPS_3 = [
 ]
 
 
-def _cross_entropy_dense_values(reference: NestedTensor, tensor: Tensor) -> Tensor:
-    r"""Read native positions and align surviving dense axes with the packed layout."""
-    if not reference.batch_first and reference.dim() > 1:
-        tensor = tensor.movedim(1, 0)
-    values = tensor[reference._packed_dense_index(device=tensor.device)]
-    # Advanced indexing puts the packed position axis first, but leaves static axes in
-    # logical order. A movedim can retain a different static-axis order in concat.
-    static_dims = reference._static_dims
-    logical_static_dims = sorted(static_dims)
-    permutation = (
-        0,
-        *(1 + logical_static_dims.index(dim) for dim in static_dims),
-        *range(1 + len(static_dims), values.dim()),
-    )
-    return values.permute(permutation)
-
-
-def _cross_entropy_compile_safe_inputs(args: tuple, kwargs: dict[str, object]) -> bool:
-    r"""Admit packed nested input and targets without specializing their partitions."""
-    from .nested_tensor import NestedTensor
-
-    input = args[0] if args else kwargs.get("input")
-    target = args[1] if len(args) > 1 else kwargs.get("target")
-    weight = args[2] if len(args) > 2 else kwargs.get("weight")
-    return (
-        isinstance(input, NestedTensor)
-        and isinstance(target, NestedTensor)
-        and input.dim() > 1
-        and target.dim() in (input.dim() - 1, input.dim())
-        and not isinstance(weight, NestedTensor)
-    )
-
-
-@NestedTensorFuncRegistry.implement(
-    F.cross_entropy, compile_safe=True, compile_guard=_cross_entropy_compile_safe_inputs
-)
+@NestedTensorFuncRegistry.implement(F.cross_entropy, compile_safe=True)
 def cross_entropy(
     input: NestedTensor | Tensor,
     target: NestedTensor | Tensor,
@@ -1991,10 +1958,11 @@ def cross_entropy(
     label_smoothing: float = 0.0,
 ):
     r"""
-    Cross entropy with PyTorch's logical class axis: dim 1, or dim 0 for a 1-D input.
+    Cross entropy with classes on the first axis of each sample, or dim 0 for a 1-D input.
 
-    For batched inputs, the class axis must be static and separate from the NestedTensor batch
-    axis. Remaining ragged axes are packed into positions and scored by the ordinary PyTorch kernel,
+    Nested scores in either ``[B, C, ...]`` or ``[C, B, ...]`` layout use ``[B, ...]`` class indices.
+    Dense scores keep the PyTorch ``[B, C, ...]`` layout regardless of the nested target's batch axis.
+    Remaining ragged axes are packed into positions and scored by the ordinary PyTorch kernel,
     without padding or iterating through elements. Both class indices and class probabilities
     support weighting, label smoothing and the dense operator's
     reduction semantics. ``reduction='none'`` retains every target position's native topology.
@@ -2003,88 +1971,107 @@ def cross_entropy(
     ``F.cross_entropy(logits.movedim(-1, 1), targets)``. The class-last convention formerly used
     only by NestedTensor is deliberately not retained.
     """
+    return _classification_loss(
+        F.cross_entropy, input, target, weight, size_average, ignore_index, reduce, reduction, label_smoothing
+    )
+
+
+@NestedTensorFuncRegistry.implement(F.nll_loss, compile_safe=True)
+def nll_loss(
+    input: NestedTensor | Tensor,
+    target: NestedTensor | Tensor,
+    weight=None,
+    size_average=None,
+    ignore_index: int = -100,
+    reduce=None,
+    reduction: str = "mean",
+):
+    r"""Score log probabilities with classes first in each sample.
+
+    As for cross entropy, move trailing classes to the first sample axis
+    before scoring. Unreduced losses keep the remaining sample positions.
+    """
+    return _classification_loss(F.nll_loss, input, target, weight, size_average, ignore_index, reduce, reduction)
+
+
+def _loss_positions(reference: NestedTensor, dim: int, values: Tensor) -> NestedTensor:
+    r"""Drop the feature axis from a packed loss operand with features on values axis one."""
+    from .aten_functions import _packed_without_dim
+
+    # Empty vocabularies still have a defined loss for ignored indices.
+    positions = values.select(1, 0) if values.size(1) else values.sum(1)
+    return _packed_without_dim(reference, dim, positions)
+
+
+@torch.compiler.allow_in_graph
+def _classification_inputs(
+    input: NestedTensor | Tensor, target: NestedTensor | Tensor, *, probabilities: bool
+) -> tuple[Tensor, Tensor, NestedTensor | None]:
+    r"""Align the valid observations for both loss evaluation and normalization.
+
+    Dense pairs and unbatched vectors need no reconstruction. For packed scores
+    the class axis is one. The reference describes positions for index labels
+    and includes the class axis for probability labels.
+    """
+    from .nested_tensor import NestedTensor
+
+    if input.dim() == 1:
+        scores = input.values() if isinstance(input, NestedTensor) else input
+        labels = target.values() if isinstance(target, NestedTensor) else target
+        return scores, labels, None
+
+    if isinstance(input, NestedTensor):
+        reference = input
+        scores = input.values()
+    elif isinstance(target, NestedTensor):
+        # Dense scores always follow PyTorch's [B, C, ...] convention, even
+        # when the nested labels place their batch on the second axis.
+        if _get_batch_dim(target) != 0:
+            target = target.transpose(0, 1)
+        reference = target
+        if probabilities:
+            scores = _aligned_values(reference, input)
+        else:
+            if target.shape != input.shape[:1] + input.shape[2:]:
+                raise ValueError("Loss input and target shapes must match")
+            scores = _packed_dense_values(target, input.movedim(1, -1)).movedim(-1, 1)
+    else:
+        return input, target, None
+
+    if isinstance(input, NestedTensor) or probabilities:
+        values_dim = _physical_to_values_dim(reference, 0)
+        if values_dim is None:
+            raise ValueError(
+                "Classification loss requires a static class axis at dim 1; use movedim(-1, 1) for class-last scores"
+            )
+        scores = scores.movedim(values_dim, 1)
+        if probabilities:
+            labels = _aligned_values(reference, target)
+            return scores, labels.movedim(values_dim, 1), reference
+        reference = _loss_positions(reference, 0, scores)
+
+    # NLLLoss2d backward requires a contiguous gradient buffer in class-first order.
+    if scores.dim() == 4:
+        scores = scores.contiguous()
+    return scores, _aligned_values(reference, target), reference
+
+
+def _classification_loss(fn, input, target, weight, *args):
+    r"""Run the native loss and restore the logical layout of unreduced positions."""
     from .aten_functions import _packed_without_dim
     from .nested_tensor import NestedTensor
-    from .ops import _broadcast_nested_to_values
 
     if isinstance(weight, NestedTensor):
         if weight.dim() != 1:
-            raise ValueError("Cross entropy class weights must be one-dimensional")
+            raise ValueError("Loss class weights must be one-dimensional")
         weight = weight.values()
-    if not isinstance(input, NestedTensor) and not isinstance(target, NestedTensor):
-        return F.cross_entropy(input, target, weight, size_average, ignore_index, reduce, reduction, label_smoothing)
 
-    if not isinstance(input, NestedTensor):
-        # A nested target defines the positions to read from an existing dense input. This is
-        # indexing into supplied storage, not materializing padded NestedTensor storage.
-        expected_shape = input.shape if input.dim() == target.dim() else input.shape[:1] + input.shape[2:]
-        if target.shape != expected_shape:
-            raise ValueError("Cross entropy input and target shapes must match")
-        if input.dim() == target.dim():
-            packed_input = _cross_entropy_dense_values(target, input)
-            return cross_entropy(
-                target.packed_like(packed_input),
-                target,
-                weight,
-                size_average,
-                ignore_index,
-                reduce,
-                reduction,
-                label_smoothing,
-            )
-        if input.dim() != target.dim() + 1:
-            raise ValueError("Cross entropy input and target ranks do not match")
-        packed_input = _cross_entropy_dense_values(target, input.movedim(1, -1)).movedim(-1, 1)
-        output = F.cross_entropy(
-            packed_input, target.values(), weight, size_average, ignore_index, reduce, reduction, label_smoothing
-        )
-        return target.packed_like(output) if output.dim() else output
-
-    if input.dim() == 1:
-        packed_target = target.values() if isinstance(target, NestedTensor) else target
-        return F.cross_entropy(
-            input.values(), packed_target, weight, size_average, ignore_index, reduce, reduction, label_smoothing
-        )
-
-    class_dim = _translate_non_batch_dim(input, 1, name="class axis")
-    values_dim = _physical_to_values_dim(input, class_dim)
-    if values_dim is None:
-        raise ValueError("Cross entropy requires a static class axis")
-    packed_input = input.values().movedim(values_dim, 1)
-    probabilities = target.dim() == input.dim()
-    if probabilities:
-        reference = input
-    else:
-        # Zero-class inputs still have a defined ignored-position loss. An empty sum builds
-        # the position-only metadata without indexing a class that does not exist.
-        positions = (
-            input.values().select(values_dim, 0) if input.values().size(values_dim) else input.values().sum(values_dim)
-        )
-        reference = _packed_without_dim(input, class_dim, positions)
-    if isinstance(target, NestedTensor):
-        if reference._has_same_layout(target):
-            packed_target = target.values()
-        else:
-            if reference.batch_first != target.batch_first or not type(input)._meta_tensor_equal(
-                reference._physical_shape,
-                target._physical_shape,
-                "Cross entropy input and target element shapes must match",
-                runtime_assert=True,
-            ):
-                raise ValueError("Cross entropy input and target element shapes must match")
-            packed_target = _broadcast_nested_to_values(reference, target)
-    else:
-        if target.shape != reference.shape:
-            raise ValueError("Cross entropy input and target shapes must match")
-        packed_target = _cross_entropy_dense_values(reference, target)
-    if packed_target is None:
-        raise ValueError("Cross entropy input and target shapes must match")
-    if probabilities:
-        packed_target = packed_target.movedim(values_dim, 1)
-    output = F.cross_entropy(
-        packed_input, packed_target, weight, size_average, ignore_index, reduce, reduction, label_smoothing
-    )
-    return _packed_without_dim(input, class_dim, output) if output.dim() else output
+    probabilities = fn is F.cross_entropy and target.dim() == input.dim()
+    scores, labels, reference = _classification_inputs(input, target, probabilities=probabilities)
+    output = fn(scores, labels, weight, *args)
+    if reference is None or not output.dim():
+        return output
+    return _packed_without_dim(reference, 0, output) if probabilities else reference.packed_like(output)
 
 
 # Linear & Embeddings
@@ -3528,7 +3515,8 @@ def _gaussian_nll_loss_packed(input, target, var, full=False, eps=1e-6, reductio
     if var.size() != input.size():
         if input.size()[:-1] == var.size():
             var = var.unsqueeze(-1)
-        elif input.size()[:-1] != var.size()[:-1] or var.size(-1) != 1:
+        # A logical trailing singleton can move to any packed static axis.
+        elif input.dim() != var.dim() or [v for x, v in zip(input.shape, var.shape) if x != v] != [1]:
             raise ValueError("var is of incorrect size")
     torch._assert_async((var >= 0).all(), "var has negative entries")
     var = var.clone()
@@ -3563,10 +3551,9 @@ def _make_loss_handler(n_tensor_args):
         tensor_args = list(args[: len(names)])
         for name in names[len(tensor_args) :]:
             tensor_args.append(kwargs.pop(name))
-        reference = next(v for v in tensor_args if isinstance(v, NestedTensor))
-        elementwise = _fn in (
-            F.binary_cross_entropy,
-            F.binary_cross_entropy_with_logits,
+        remaining = list(args[len(names) :])
+        binary = _fn in (F.binary_cross_entropy, F.binary_cross_entropy_with_logits)
+        elementwise = binary or _fn in (
             F.gaussian_nll_loss,
             F.hinge_embedding_loss,
             F.huber_loss,
@@ -3577,14 +3564,15 @@ def _make_loss_handler(n_tensor_args):
             F.smooth_l1_loss,
             F.soft_margin_loss,
         )
-        if elementwise:
+        if elementwise and not binary:
             broadcast_args = tensor_args[:2] if _fn is F.gaussian_nll_loss else tensor_args
             tensor_indices = [i for i, value in enumerate(broadcast_args) if isinstance(value, Tensor)]
             broadcasted = torch.broadcast_tensors(*(tensor_args[i] for i in tensor_indices))
             for index, value in zip(tensor_indices, broadcasted):
                 tensor_args[index] = value
-            reference = next(v for v in tensor_args if isinstance(v, NestedTensor))
 
+        # A weight can be the only operand carrying the valid positions.
+        reference = next(v for v in (*tensor_args, *remaining, *kwargs.values()) if isinstance(v, NestedTensor))
         if _fn is F.gaussian_nll_loss and isinstance(tensor_args[2], NestedTensor):
             variance = tensor_args[2]
             if variance.batch_first != reference.batch_first or len(variance) != len(reference):
@@ -3600,43 +3588,51 @@ def _make_loss_handler(n_tensor_args):
                 )
                 tensor_args[2] = variance.unsqueeze(-1)
             elif variance_rank == input_rank:
+                different = reference._physical_shape != variance._physical_shape
                 torch._assert_async(
-                    (reference._physical_shape[:, :-1] == variance._physical_shape[:, :-1]).all()
-                    & (
-                        (reference._physical_shape[:, -1] == variance._physical_shape[:, -1])
-                        | (variance._physical_shape[:, -1] == 1)
-                    ).all(),
+                    (~different | (variance._physical_shape == 1)).all() & (different.sum(1) <= 1).all(),
                     "Gaussian variance sample shapes must match input positions",
                 )
             else:
                 raise ValueError("var is of incorrect size")
+        elif _fn is F.gaussian_nll_loss and isinstance(tensor_args[2], Tensor):
+            variance = tensor_args[2]
+            if variance.shape == reference.shape[:-1]:
+                tensor_args[2] = variance.unsqueeze(-1)
+
+        if _fn in (F.cosine_embedding_loss, F.multi_margin_loss) and len(reference._static_dims) == 1:
+            # Each vector has one scalar label, in the vector's packed row order.
+            labels = tensor_args[-1]
+            if labels.dim() == reference.dim() - 1:
+                positions = _loss_positions(reference, reference._static_dims[0], reference.values())
+                tensor_args[-1] = _aligned_values(positions, labels)
 
         def pack(value):
             if isinstance(value, NestedTensor):
+                if not elementwise:
+                    return _aligned_values(reference, value)
                 if value.batch_first != reference.batch_first or len(value) != len(reference):
                     raise ValueError("Loss operands must have matching batch lengths and batch placement")
-                if elementwise:
-                    if reference._has_same_layout(value):
-                        return value.values()
-                    values = _broadcast_nested_to_values(reference, value)
-                    if values is None:
-                        raise ValueError("Loss tensor argument cannot be aligned with the NestedTensor input")
-                    return values
-                type(reference)._meta_tensor_equal(
-                    reference._offsets,
-                    value._offsets,
-                    "Loss operands must have matching per-sample positions",
-                    runtime_assert=True,
-                )
-                return value.values()
-            if isinstance(value, Tensor) and value.dim() == reference.dim():
+                if reference._has_same_layout(value):
+                    return value.values()
+                values = _broadcast_nested_to_values(reference, value)
+                if values is None:
+                    raise ValueError("Loss tensor argument cannot be aligned with the NestedTensor input")
+                return values
+            if isinstance(value, Tensor) and (value.dim() == reference.dim() or (binary and value.dim() > 0)):
                 values = _resolve_dense_for_values(reference, value)
                 if values is None:
+                    # A packed per-row weight may broadcast over the static tail.
+                    if (
+                        binary
+                        and value.dim() == reference.values().dim()
+                        and value.size(0) == reference.values().size(0)
+                    ):
+                        return value
                     raise ValueError("Loss tensor argument cannot be aligned with the NestedTensor input")
                 return values
             return value
 
-        remaining = list(args[len(names) :])
         batchmean = _fn is F.kl_div and (remaining[2] if len(remaining) > 2 else kwargs.get("reduction")) == "batchmean"
         if batchmean:
             if len(remaining) > 2:
@@ -3644,8 +3640,20 @@ def _make_loss_handler(n_tensor_args):
             else:
                 kwargs["reduction"] = "sum"
         loss_fn = _gaussian_nll_loss_packed if _fn is F.gaussian_nll_loss and _is_compiling() else _fn
+        if binary:
+            # Dense packed operands go directly to BCE's exact shape check.
+            operands = [
+                (
+                    _aligned_values(reference, value)
+                    if isinstance(value, NestedTensor) or value.dim() == reference.dim()
+                    else value
+                )
+                for value in tensor_args
+            ]
+        else:
+            operands = [pack(value) for value in tensor_args]
         output = loss_fn(
-            *(pack(value) for value in tensor_args),
+            *operands,
             *(pack(value) for value in remaining),
             **{name: pack(value) for name, value in kwargs.items()},
         )

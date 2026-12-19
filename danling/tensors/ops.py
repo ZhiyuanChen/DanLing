@@ -969,7 +969,7 @@ def _broadcast_nested_to_values(
 
 def _expand_nested_as_values(target: NestedTensor, source: NestedTensor) -> Tensor:
     r"""Read ``source`` at every packed coordinate of an authoritative target shape."""
-    if source.batch_first != target.batch_first or len(source) != len(target):
+    if _get_batch_dim(source) != _get_batch_dim(target) or _batch_size(source) != _batch_size(target):
         raise ValueError("expand_as(): NestedTensor operands must have matching batch lengths and batch placement")
     shift = len(target._permutation) - len(source._permutation)
     if shift < 0:
@@ -2206,9 +2206,56 @@ def _concat_dim_for_tensor_dim(input: NestedTensor, dim: int) -> int | None:
 # ---------------------------------------------------------------------------
 
 
+def _batch_size(input: NestedTensor) -> int:
+    r"""Retain the logical batch extent, including its symbol across layout rebuilds."""
+    return input._logical_shape[_get_batch_dim(input)]
+
+
 def _get_batch_dim(input: NestedTensor) -> int:
     r"""Return the owner axis, which is always zero for scalar samples."""
     return type(input)._batch_dim_from_logical_shape(input._logical_shape, input.batch_first)
+
+
+def _aligned_values(reference: NestedTensor, other: Tensor) -> Tensor:
+    r"""Read exactly the observations in reference order, without broadcasting labels."""
+    from .nested_tensor import NestedTensor
+
+    message = "Per-sample observation shapes must match"
+    if other.dim() != reference.dim():
+        raise ValueError(message)
+    if not isinstance(other, NestedTensor):
+        for extent, size in zip(reference.shape, other.shape):
+            equal = extent == size
+            if isinstance(equal, torch.SymBool):
+                torch._check(equal, lambda: message)
+            elif not equal:
+                raise ValueError(message)
+        return _packed_dense_values(reference, other)
+    if _get_batch_dim(reference) != _get_batch_dim(other):
+        other = other.transpose(0, 1)
+    if reference._has_same_layout(other):
+        return other.values()
+    if not type(reference)._meta_tensor_equal(
+        reference._physical_shape, other._physical_shape, message, runtime_assert=True
+    ):
+        raise ValueError(message)
+    return _expand_nested_as_values(reference, other)
+
+
+def _packed_dense_values(reference: NestedTensor, tensor: Tensor) -> Tensor:
+    r"""Read valid positions in packed order, retaining any extra trailing dense axes."""
+    tensor = tensor.movedim(_get_batch_dim(reference), 0)
+    values = tensor[reference._packed_dense_index(device=tensor.device, match_static=True)]
+    # Advanced indexing leaves static axes in logical order. A transpose can
+    # retain a different static-axis order in the packed values.
+    static_dims = reference._static_dims
+    logical_static_dims = sorted(static_dims)
+    permutation = (
+        0,
+        *(1 + logical_static_dims.index(dim) for dim in static_dims),
+        *range(1 + len(static_dims), values.dim()),
+    )
+    return values.permute(permutation)
 
 
 def _normalize_dim(dim: int, ndim: int) -> int:
