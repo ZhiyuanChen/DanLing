@@ -27,6 +27,7 @@ from torch.testing import assert_close
 from torchmetrics.functional import classification as tmfc
 
 from danling import NestedTensor
+from danling.metrics import binary_metrics
 from danling.metrics.functional import (
     MetricFunc,
     binary_accuracy,
@@ -119,6 +120,23 @@ class TestGlobalMetricsLocalBehavior:
             metrics.update(logits, raw_target)
 
             assert_metric_outputs(metrics.value(), function_map, pred, target)
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+    def test_binary_score_scale(self, order):
+        scores = torch.tensor([0.4, 0.9, -0.1, 1.2])
+        labels = torch.tensor([1, 0, 0, 1])
+        metrics = binary_metrics(distributed=False)
+        counts = GlobalMetrics(binary_accuracy(), distributed=False)
+        for index in order:
+            for metric in (metrics, counts):
+                metric.update(scores.chunk(2)[index], labels.chunk(2)[index])
+                metric.average()
+        assert metrics.avg["auroc"] == pytest.approx(0.75)
+        assert metrics.avg["acc"] == counts.avg["acc"] == pytest.approx(0.75)
+        metrics.reset()
+        metrics.update(scores[:2], labels[:2])
+        assert_close(metrics.preds, scores[:2])
+        assert metrics.avg["acc"] == pytest.approx(0.0)
 
     def test_binary_average(self):
         metrics = make_binary_metrics(distributed=False)
@@ -670,6 +688,14 @@ def _distributed_global_batch_worker(rank: int, world_size: int):
             atol=ATOL,
             check_dtype=False,
         )
+
+        metrics.reset()
+        scores = torch.tensor([0.4, 0.9]) if rank == 0 else torch.tensor([-0.1, 1.2])
+        labels = torch.tensor([1, 0]) if rank == 0 else torch.tensor([0, 1])
+        metrics.update(scores, labels)
+        for reduction in (metrics.batch(), metrics.average()):
+            assert reduction["acc"] == pytest.approx(0.75)
+            assert reduction["auroc"] == pytest.approx(0.75)
 
 
 def _distributed_global_public_artifacts_worker(rank: int, world_size: int):

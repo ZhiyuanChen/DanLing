@@ -209,7 +209,7 @@ def preprocess_classification(
     raise ValueError(f"Invalid task: {task}")
 
 
-def preprocess_binary(
+def _binary_observations(
     input: Tensor | NestedTensor | Sequence,
     target: Tensor | NestedTensor | Sequence,
     ignore_index: int | None = -100,
@@ -219,9 +219,20 @@ def preprocess_binary(
     if ignore_index is not None:
         mask = target != ignore_index
         input, target = input[mask], target[mask]
-    if input.numel() > 0 and (input.max() > 1 or input.min() < 0):
-        input = input.sigmoid()
     return input, target
+
+
+def _has_logits(scores: Tensor) -> bool:
+    return scores.numel() > 0 and bool((scores > 1).any() | (scores < 0).any())
+
+
+def preprocess_binary(
+    input: Tensor | NestedTensor | Sequence,
+    target: Tensor | NestedTensor | Sequence,
+    ignore_index: int | None = -100,
+) -> tuple[Tensor, Tensor]:
+    input, target = _binary_observations(input, target, ignore_index)
+    return (input.sigmoid() if _has_logits(input) else input), target
 
 
 def preprocess_multiclass(

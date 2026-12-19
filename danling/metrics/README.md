@@ -17,6 +17,9 @@ The design is exact-by-default while keeping a lighter streaming path available 
   - Computes values from shared [`MetricState`][danling.metrics.MetricState].
   - `bat` synchronizes the current-step exact state: reduced current-step confusion matrices when sufficient, gathered current-step `preds/targets` otherwise.
   - Performs distributed synchronization lazily in `average()`.
+  - Binary metrics infer the score scale across each reduction. If any valid score
+    falls outside `[0, 1]`, all scores in that reduction are treated as logits.
+    For logits that may stay entirely in range, apply `sigmoid()` before updating.
   - In distributed exact mode, descriptors that require `preds/targets` gather full artifacts on `average()`, so this path is best reserved for eval/reporting rather than hot training-loop logging.
 - [`StreamMetrics`][danling.metrics.StreamMetrics]
   - Computes streaming scores online and tracks running averages.
