@@ -2361,6 +2361,8 @@ class TestTorchRunnerStepExecution:
         )
         try:
             runner.model = nn.Linear(1, 1)
+            token_ids = torch.tensor([2049, 70563])
+            runner.model.register_buffer("token_ids", token_ids)
             runner.dataloaders["train"] = [1.0]
             runner.train_steps(train_splits=["train"], evaluate_splits=[])
 
@@ -2373,6 +2375,7 @@ class TestTorchRunnerStepExecution:
             model_payload = torch.load(checkpoint_dir / "model.pth", map_location="cpu", weights_only=False)
             assert "model" in model_payload
             assert model_payload["model"]["weight"].dtype == torch.float16
+            torch.testing.assert_close(model_payload["model"]["token_ids"], token_ids)
         finally:
             runner.close()
 
