@@ -337,6 +337,26 @@ class TestConvolution:
             torch.autograd.grad(expected.square().sum(), (values, weight)),
         )
 
+    @pytest.mark.parametrize("groups,stride", [(1, 2), (2, 1)])
+    def test_narrow_sizes(self, device, groups, stride):
+        values = torch.randn(250, 2, device=device, dtype=torch.double, requires_grad=True)
+        weight = torch.randn(4, 2 // groups, 3, device=device, dtype=torch.double, requires_grad=True)
+        source = NT.from_packed(
+            values,
+            torch.tensor([0, 250], dtype=torch.uint8),
+            torch.tensor([[2, 250]], dtype=torch.uint8),
+            ragged_dims=(1,),
+            batch_first=False,
+        )
+        actual = F.conv1d(source, weight, padding=5, stride=stride, groups=groups)
+        expected = F.conv1d(values.T, weight, padding=5, stride=stride, groups=groups)
+        assert actual.shape == (4, 1, expected.size(1))
+        torch.testing.assert_close(actual.unbind(1), (expected,))
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.values().square().sum(), (values, weight)),
+            torch.autograd.grad(expected.square().sum(), (values, weight)),
+        )
+
     @pytest.mark.parametrize("stride", [1, 2, 4])
     def test_spatial(self, device, tolerances, stride):
         _compare_conv1d(device, kernel_size=3, padding=1, stride=stride, tolerances=tolerances)

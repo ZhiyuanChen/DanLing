@@ -109,7 +109,7 @@ data = nested.tolist()
 tensor, mask = nested.tensor_mask
 
 # Access individual items
-first_item = nested[0]  # Returns the first tensor
+first_item = nested[0]  # Batch on axis 0
 ```
 
 ### Grouped statistics
@@ -450,12 +450,13 @@ elementwise operations, static-tail broadcasting, and static-tail
 normalization. Batch-first single-ragged-axis slices support per-sample bounds and positive
 steps; compiling their data-dependent output lengths requires
 `torch._dynamo.config.capture_dynamic_output_shape_ops = True`.
-Fixed sample indices such as `nt[0]` and `nt[-1]`, and batch-axis `select`
-and `unbind`, reconstruct dense views directly from tensor-backed metadata
-under compilation. Python iteration and `tuple(nt)` also support batch-first
-layouts. On PyTorch 2.13, Dynamo treats symbolic Python indices and iteration
-as operations on logical dimension zero; for `batch_first=False`, use the
-explicit batch-axis operations `nt.select(1, index)` and `nt.unbind(1)`.
+Indexing follows the logical axes in `shape`. With `batch_first=False`, a
+`[T, B, C]` tensor has length `T`. Migrate uses of `x[i]` for retrieving a
+sample to `x[:, i]` or `x.select(1, i)`, and use `x.size(1)` for the sample
+count. Plain iteration follows `unbind(0)`, which requires a batch or static
+axis. Use `x.unbind(1)` to iterate over samples when time is ragged.
+Scalar samples have just one axis, the batch axis.
+
 Dynamic reconstruction with explicit `ragged_dims` also supports symbolic
 element dimensions in compiled code. The constructor retains tensor-backed
 shape tables and row splits, so the rebuilt tensor can cross graph boundaries

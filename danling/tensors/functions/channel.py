@@ -27,7 +27,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..aten_functions import _is_fake_tensor
-from ..ops import _check_execution_guard, _ExecutionGuardKind, _is_compiling, _static_channels_match
+from ..ops import _batch_size, _check_execution_guard, _ExecutionGuardKind, _is_compiling, _static_channels_match
 
 if TYPE_CHECKING:
     from ..nested_tensor import NestedTensor
@@ -98,7 +98,8 @@ def _uniform_element_shape(input: NestedTensor) -> tuple[int, ...] | None:
         if not torch.equal(rows, rows[:1].expand_as(rows)):
             return None
         shape = tuple(int(size) for size in rows[0].tolist())
-    expected = (len(input) * shape[0], *shape[1:]) if shape else (len(input),)
+    batch_size = _batch_size(input)
+    expected = (batch_size * shape[0], *shape[1:]) if shape else (batch_size,)
     if tuple(int(size) for size in input.values().shape) != expected:
         return None
     return shape
@@ -108,35 +109,34 @@ def _uniform_dense_values(input: NestedTensor) -> torch.Tensor | None:
     shape = _uniform_element_shape(input)
     if shape is None:
         return None
-    return input.values().reshape(len(input), *shape)
-
-
-def _uniform_shape_tensor(input: NestedTensor, element_shape: tuple[int, ...]) -> torch.Tensor:
-    return torch.tensor([element_shape] * len(input), dtype=torch.long)
+    return input.values().reshape(_batch_size(input), *shape)
 
 
 def _from_uniform_values(input: NestedTensor, values: torch.Tensor, element_shape: tuple[int, ...]) -> NestedTensor:
     packed_size = int(element_shape[0]) if element_shape else 1
-    packed_values = values.reshape(len(input) * packed_size, *element_shape[1:])
+    batch_size = _batch_size(input)
+    packed_sizes = (packed_size,) * batch_size
+    element_shapes = (element_shape,) * batch_size
+    packed_values = values.reshape(batch_size * packed_size, *element_shape[1:])
     return type(input).from_packed(
         packed_values,
-        type(input)._offsets_from_sizes((packed_size,) * len(input), dtype=torch.long),
-        _uniform_shape_tensor(input, element_shape),
+        type(input)._offsets_from_sizes(packed_sizes, dtype=torch.long),
+        torch.tensor(element_shapes, dtype=torch.long, device="cpu"),
         permutation=tuple(range(len(element_shape))),
         ragged_dims=input._ragged_dims if input._ragged_dims_explicit else None,
         batch_first=input.batch_first,
         padding_value=input.padding_value,
         mask_value=input.mask_value,
         pin_memory=input._pin_memory,
-        packed_sizes=(packed_size,) * len(input),
-        element_shapes=tuple(element_shape for _ in range(len(input))),
+        packed_sizes=packed_sizes,
+        element_shapes=element_shapes,
     )
 
 
 def _per_element(input: NestedTensor, fn, *args, **kwargs) -> NestedTensor:
     _check_execution_guard(_ExecutionGuardKind.STORAGE_MAP, f"{fn.__name__}_per_element")
     cls = type(input)
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         return cls([], **input._meta(include_dtype=True))
     with torch._C.DisableTorchFunctionSubclass():
         return cls([fn(t, *args, **kwargs) for t in input._storage], **input._meta())
@@ -242,7 +242,7 @@ def _channel_shuffle_ragged(input: NestedTensor, groups: int) -> NestedTensor:
 
 
 def _can_use_packed_pixel2d(input: NestedTensor, channels: int) -> bool:
-    if triton is None or len(input) == 0 or not input.values().is_cuda:
+    if triton is None or _batch_size(input) == 0 or not input.values().is_cuda:
         return False
     if input._physical_shape.size(1) != 3:
         return False
@@ -288,7 +288,7 @@ def _pixel_output_meta(
         output_packed_sizes.append(output_shape[1] * output_shape[2])
     if not output_shapes:
         return None
-    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long)
+    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long, device="cpu")
 
 
 def _pixel_shape_meta(

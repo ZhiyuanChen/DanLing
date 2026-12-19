@@ -961,8 +961,9 @@ class TestArithmeticFunctions:
         assert_close(output, reference)
 
     def test_wrapped_ops_preserve_state(self):
+        parts = [torch.tensor([1, 2]), torch.tensor([3])]
         nt = NestedTensor(
-            [torch.tensor([1, 2]), torch.tensor([3])],
+            parts,
             batch_first=False,
             padding_value=-5,
             mask_value=True,
@@ -971,8 +972,7 @@ class TestArithmeticFunctions:
         assert output.batch_first is False
         assert output.padding_value == -5
         assert output.mask_value is True
-        reference = NT([t + 1 for t in nt], **reference_options(nt))
-        assert_close(output, reference)
+        torch.testing.assert_close(output.unbind(1), [part + 1 for part in parts])
 
 
 class TestCompile:
@@ -2047,6 +2047,17 @@ class TestEinsum:
 
 class TestFlattenUnflatten:
 
+    @pytest.mark.parametrize("batch_first", [True, False])
+    def test_empty_mixed_axes(self, device, batch_first):
+        parts = [torch.randn(2, n, 3, device=device, requires_grad=True) for n in (2, 4)]
+        source = NT(parts, batch_first=batch_first)
+        empty = source[:0] if batch_first else source[:, :0]
+        output = empty.flatten(2)
+        torch.testing.assert_close(output.tensor, empty.tensor.flatten(2))
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), parts), tuple(torch.zeros_like(part) for part in parts)
+        )
+
     @pytest.mark.usefixtures("isolated_compiler")
     @pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
     @pytest.mark.parametrize("batch_first", [True, False])
@@ -2282,7 +2293,7 @@ class TestFlattenUnflatten:
                 ragged_dims=(0,),
                 batch_first=batch_first,
             )
-            return value[:0] if count == 0 else value
+            return value.narrow(0 if batch_first else 1, 0, count) if count == 0 else value
 
         source, reference = (batch(count) for count in batches)
         native_operation = (
@@ -2489,14 +2500,15 @@ class TestFlattenUnflatten:
         assert all(torch.equal(rows[k], ref[k]) for k in range(len(ref)))
 
     def test_flatten_batch_first_false_rows(self):
-        grid = NestedTensor([torch.randn(4, 4, 3), torch.randn(6, 6, 3)], batch_first=False)
+        parts = [torch.randn(4, 4, 3), torch.randn(6, 6, 3)]
+        grid = NestedTensor(parts, batch_first=False)
         rows = grid.flatten(0, 1)
         assert rows.batch_first is True
         assert rows.shape == torch.Size((10, 6, 3))
         assert [tuple(x.shape) for x in rows] == [(4, 3), (6, 3)] * 4 + [(6, 3)] * 2
         ref = []
         for row in range(6):
-            ref.extend(grid[batch][row] for batch in range(2) if row < grid[batch].shape[0])
+            ref.extend(part[row] for part in parts if row < part.shape[0])
         assert all(torch.equal(rows[index], ref[index]) for index in range(len(ref)))
 
     def test_flatten_batch_middle(self):
@@ -2689,6 +2701,11 @@ class TestFlipAndRoll:
 
 class TestIndexingReadOps:
 
+    def test_tensor_getitem_batch_second(self):
+        parts = [torch.arange(n * 3).reshape(n, 3) for n in (2, 4)]
+        source = NT(parts, batch_first=False)
+        torch.testing.assert_close(torch.Tensor.__getitem__(source, (slice(None), 0)), parts[0])
+
     def test_index_select(self, device, float_dtype):
         nt = NestedTensor(
             [
@@ -2713,16 +2730,11 @@ class TestIndexingReadOps:
         assert_close(output, reference)
 
     def test_index_select_batch_first_false(self, device, float_dtype):
-        nt = NestedTensor(
-            [
-                torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device, dtype=float_dtype),
-                torch.tensor([[5.0, 6.0], [7.0, 8.0]], device=device, dtype=float_dtype),
-            ],
-            batch_first=False,
-        )
+        first = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device, dtype=float_dtype)
+        second = torch.tensor([[5.0, 6.0], [7.0, 8.0]], device=device, dtype=float_dtype)
+        nt = NestedTensor([first, second], batch_first=False)
         output = torch.index_select(nt, 1, torch.tensor([1, 0, 1], device=device))
-        reference = NT([nt[1], nt[0], nt[1]], **reference_options(nt))
-        assert_close(output, reference)
+        torch.testing.assert_close(output.unbind(1), (second, first, second))
 
     def test_masked_select(self, device, float_dtype):
         nt = NestedTensor(
@@ -2816,6 +2828,14 @@ class TestIndexingReadOps:
 
 
 class TestIndexingWriteOps:
+
+    def test_tensor_setitem_batch_second(self):
+        parts = [torch.arange(n * 3).reshape(n, 3) for n in (2, 4)]
+        source = NT(parts, batch_first=False)
+        torch.Tensor.__setitem__(source, 0, -1)
+        for part in parts:
+            part[0] = -1
+        torch.testing.assert_close(source.unbind(1), parts)
 
     def test_index_add(self, device, float_dtype):
         base = NestedTensor(
@@ -3176,11 +3196,16 @@ class TestInnerProducts:
 
     @pytest.mark.parametrize("batch_first", [True, False])
     def test_pairwise_outer_and_addr(self, batch_first):
-        left = NT([torch.arange(2.0), torch.arange(3.0)], batch_first=batch_first)
-        right = NT([torch.arange(4.0), torch.arange(2.0)], batch_first=batch_first)
+        left_parts = [torch.arange(2.0), torch.arange(3.0)]
+        right_parts = [torch.arange(4.0), torch.arange(2.0)]
+        left = NT(left_parts, batch_first=batch_first)
+        right = NT(right_parts, batch_first=batch_first)
         outer = torch.outer(left, right)
         biased = torch.addr(torch.tensor(2.0), left, right, beta=3, alpha=2)
-        for actual, added, first, second in zip(outer, biased, left, right):
+        dim = 0 if batch_first else 1
+        for actual, added, first, second in zip(
+            outer.unbind(dim), biased.unbind(dim), left_parts, right_parts, strict=True
+        ):
             assert_close(actual, torch.outer(first, second))
             assert_close(added, torch.addr(torch.tensor(2.0), first, second, beta=3, alpha=2))
 
@@ -3773,9 +3798,12 @@ class TestMatrixMultiplication:
             expected = [part @ reference_right[index] for index, part in enumerate(reference_left)]
         output = operation(left, right)
         assert output.batch_first is batch_first
-        torch.testing.assert_close(output.unbind(0 if batch_first else 1), expected)
+        samples = output.unbind(0 if batch_first else 1)
+        torch.testing.assert_close(samples, expected)
         probes = [torch.randn_like(part) for part in expected]
-        gradients = torch.autograd.grad(sum((part * probe).sum() for part, probe in zip(output, probes)), actual_inputs)
+        gradients = torch.autograd.grad(
+            sum((part * probe).sum() for part, probe in zip(samples, probes)), actual_inputs
+        )
         references = torch.autograd.grad(
             sum((part * probe).sum() for part, probe in zip(expected, probes)), reference_inputs
         )
@@ -4725,6 +4753,39 @@ class TestMatrixOps:
         assert_close(result[0], torch.diagonal(a, dim1=1, dim2=2))
         assert_close(result[1], torch.diagonal(b, dim1=1, dim2=2))
 
+    def test_diagonal_mutation(self, device):
+        values = torch.randn(5, 3, 4, device=device, requires_grad=True)
+        x = NT(values.split((2, 3))) * 1
+        result = x.diagonal(1, 2, 3)
+        reference = values.clone()
+        expected = reference.diagonal(1, 1, 2)
+        probe = torch.randn_like(expected)
+        assert_close(
+            torch.autograd.grad(result, values, NT(probe.split((2, 3))), retain_graph=True),
+            torch.autograd.grad(expected, values, probe, retain_graph=True),
+        )
+        result.mul_(2)
+        expected.mul_(2)
+        assert_close(x.values(), reference)
+        for actual, target in ((x.values(), reference), (result.values(), expected)):
+            assert_close(
+                torch.autograd.grad(actual.sum(), values, retain_graph=True),
+                torch.autograd.grad(target.sum(), values, retain_graph=True),
+            )
+        with torch.no_grad(), pytest.raises(RuntimeError, match="gathered"):
+            torch.diagonal(x[:, 1:], dim1=2, dim2=3).zero_()
+
+    @pytest.mark.parametrize("dim", [1, 2], ids=["ragged", "static"])
+    def test_diagonal_method_gradients(self, device, dim):
+        parts = [torch.randn(n, 3, 4, device=device, requires_grad=True) for n in (2, 5)]
+        actual = NT(parts, ragged_dims=(0,)).diagonal(dim1=dim, dim2=-1).unbind()
+        expected = [part.diagonal(dim1=dim - 1, dim2=-1) for part in parts]
+        torch.testing.assert_close(actual, expected)
+        gradients = [torch.randn_like(part) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, parts, gradients), torch.autograd.grad(expected, parts, gradients)
+        )
+
     def test_inverse(self, device, float_dtype):
         # Use well-conditioned matrices
         a = torch.eye(3, device=device, dtype=float_dtype) + 0.1 * torch.randn(3, 3, device=device, dtype=float_dtype)
@@ -5236,6 +5297,13 @@ class TestReductionOps:
         )
         output = torch.all(nt)
         assert_close(output, torch.tensor(True, device=device))
+
+    @pytest.mark.parametrize("op", [torch.amax, torch.amin])
+    def test_extrema_keep_batch_axis(self, op):
+        parts = [torch.randn(length, 3) for length in (3, 5)]
+        output = op(NT(parts, batch_first=False), dim=(), keepdim=True)
+        expected = torch.stack([op(part, dim=(), keepdim=True) for part in parts], dim=1)
+        torch.testing.assert_close(output, expected)
 
     def test_amax_amin_aminmax_ignore_padding(self, device, float_dtype):
         nt = NestedTensor(
@@ -5869,7 +5937,7 @@ class TestPackedCoordinateTransforms:
             call = native = partial(torch.diag, diagonal=-1)
 
         compiled = torch.compile(call, backend="aot_eager", fullgraph=True, dynamic=True)
-        output = compiled(source)
+        output = compiled(source).unbind(1)
         expected = [native(value) for value in references]
         weights = [torch.randn_like(value) for value in expected]
         for actual, reference in zip(output, expected):
@@ -7634,8 +7702,9 @@ class TestPackedMixedBroadcast:
             assert values.ragged_dims == (1,)
             assert values.padding_value == -7 and values.mask_value is False
             assert values.element_sizes().tolist() == [[3, length, 7] for length in lengths]
-            for index, reference in enumerate(references):
-                torch.testing.assert_close(values[index], reference[operand_index])
+            torch.testing.assert_close(
+                values.unbind(0 if batch_first else 1), [reference[operand_index] for reference in references]
+            )
         reference_loss = sum(
             sum((index + 1) * value.square().sum() for index, value in enumerate(reference)) for reference in references
         )
@@ -7834,7 +7903,7 @@ def _repeat_leaf(shapes, *, ragged_dims, batch_first=True):
 
 
 def _repeat_elements(source: NestedTensor, repeats: int) -> list[torch.Tensor]:
-    return [source[index] for index in range(len(source)) for _ in range(repeats)]
+    return [part for part in source.unbind(0 if source.batch_first else 1) for _ in range(repeats)]
 
 
 class TestBatchRepeat:
@@ -8007,6 +8076,8 @@ def _gather_select_index(shapes, element_dim):
 
 
 def _assert_elements(output, expected):
+    if isinstance(output, NT):
+        output = output.unbind(0 if output.batch_first or output.ndim == 1 else 1)
     assert len(output) == len(expected)
     for actual, reference in zip(output, expected):
         assert actual.shape == reference.shape
@@ -9725,6 +9796,44 @@ class TestUnbind:
 
 
 class TestCat:
+
+    def test_singleton_axis(self):
+        source = NT([torch.ones(2), torch.ones(3)])
+        with pytest.raises(IndexError):
+            torch.cat((source,), dim=2)
+
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_empty_promotion(self, device, dim):
+        integer = torch.tensor([2**24 + 1], device=device)
+        single = torch.ones(1, device=device, dtype=torch.float32)
+        empty = torch.empty(0, device=device, dtype=torch.float64)
+        result = torch.cat((NT([integer]), NT([single]), empty), dim=dim)
+        torch.testing.assert_close(result.values(), torch.cat((integer, single, empty)), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("operand", ["singleton", "dense", "nested"])
+    def test_empty_operands(self, device, operand):
+        values = torch.arange(5.0, device=device, requires_grad=True)
+        source = NT(values.split((2, 3)))
+        other = values.detach().double().requires_grad_()
+        empty = NT(other.split((2, 3)))[:0] if operand == "nested" else other[:0]
+        result = torch.cat((source,)) if operand == "singleton" else torch.cat((source, empty))
+        expected = torch.cat((values,)) if operand == "singleton" else torch.cat((values, other[:0]))
+        torch.testing.assert_close(result.values(), expected)
+        if operand != "singleton":
+            torch.testing.assert_close(torch.autograd.grad(result.values().sum(), other)[0], torch.zeros_like(other))
+        with torch.no_grad():
+            result.values().zero_()
+        torch.testing.assert_close(source.values(), values)
+
+    @pytest.mark.parametrize("square", [False, True])
+    def test_empty_ragged_axis(self, device, square):
+        parts = [torch.randn(n, n if square else 4, device=device, requires_grad=True) for n in (2, 3)]
+        empty = NT(parts)[:0]
+        result = torch.cat((empty, empty), dim=1)
+        torch.testing.assert_close(result.tensor, torch.cat((empty.tensor, empty.tensor), dim=1))
+        torch.testing.assert_close(
+            torch.autograd.grad(result.values().sum(), parts), tuple(torch.zeros_like(part) for part in parts)
+        )
 
     @pytest.mark.usefixtures("isolated_compiler")
     @pytest.mark.parametrize("batch_first", [True, False])

@@ -812,7 +812,9 @@ class TestConv:
         weight = torch.randn(4, 2, 3, device=device, dtype=float_dtype)
         bias = torch.randn(4, device=device, dtype=float_dtype)
         output = F.conv1d(input, weight, bias, stride=1, padding=1)
-        reference = NT([F.conv1d(t, weight, bias, stride=1, padding=1) for t in input], **reference_options(input))
+        reference = NT(
+            [F.conv1d(t, weight, bias, stride=1, padding=1) for t in input.unbind(1)], **reference_options(input)
+        )
         atol, rtol = self._tolerances(device, float_dtype)
         assert_close(output, reference, atol=atol, rtol=rtol)
 
@@ -1336,6 +1338,19 @@ class TestGridOps:
 
 class TestInterpolate:
 
+    @pytest.mark.parametrize("batch_first", [True, False])
+    def test_transposed_spatial_axes(self, device, batch_first):
+        parts = [torch.randn(c, 3, 4, device=device, dtype=torch.double, requires_grad=True) for c in (2, 4)]
+        source = NT(parts, batch_first=batch_first).transpose(-2, -1)
+        output = F.interpolate(source, scale_factor=(2, 1), mode="nearest")
+        actual = output.unbind(0 if batch_first else 1)
+        expected = [F.interpolate(part.mT[None], scale_factor=(2, 1), mode="nearest")[0] for part in parts]
+        torch.testing.assert_close(actual, expected)
+        gradients = [torch.randn_like(part) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, parts, gradients), torch.autograd.grad(expected, parts, gradients)
+        )
+
     def test_interpolate_bilinear(self, device, float_dtype):
         nt = NT(
             [
@@ -1780,11 +1795,12 @@ class TestModuleIntegration:
         expected, expected_hidden = reference_module(pack_sequence(references, enforce_sorted=False), reference_initial)
         assert_close(next_random, torch.rand(3, device=device))
         expected_parts = unpack_sequence(expected)
-        assert_close(list(output), expected_parts, atol=1e-5, rtol=1e-4)
+        output_parts = output.unbind(0 if batch_first else 1)
+        assert_close(output_parts, expected_parts, atol=1e-5, rtol=1e-4)
         hidden = hidden if module_type is nn.LSTM else (hidden,)
         expected_hidden = expected_hidden if module_type is nn.LSTM else (expected_hidden,)
         assert_close(hidden, expected_hidden, atol=1e-5, rtol=1e-4)
-        loss = sum(part.square().sum() for part in output) + sum(state.square().sum() for state in hidden)
+        loss = sum(part.square().sum() for part in output_parts) + sum(state.square().sum() for state in hidden)
         expected_loss = sum(part.square().sum() for part in expected_parts) + sum(
             state.square().sum() for state in expected_hidden
         )
@@ -1819,8 +1835,9 @@ class TestModuleIntegration:
             output, hidden = module(nested)
             reference = module(elements[1].unsqueeze(batch_axis))[0].squeeze(batch_axis)
 
-        assert [tuple(t.shape) for t in output] == [(0, 16), (3, 16)]
-        assert_close(output[1], reference, atol=1e-4, rtol=1e-4)
+        parts = output.unbind(batch_axis)
+        assert [tuple(t.shape) for t in parts] == [(0, 16), (3, 16)]
+        assert_close(parts[1], reference, atol=1e-4, rtol=1e-4)
         assert hidden.shape == (1, 2, 16)
 
     @pytest.mark.parametrize("batch_first", [True, False])
@@ -1832,7 +1849,7 @@ class TestModuleIntegration:
         with torch.no_grad():
             output, hidden = module(nested)
 
-        assert [tuple(t.shape) for t in output] == [(0, 16), (0, 16)]
+        assert [tuple(t.shape) for t in output.unbind(0 if batch_first else 1)] == [(0, 16), (0, 16)]
         assert hidden.shape == (1, 2, 16)
 
 
@@ -4010,7 +4027,7 @@ class TestScaledDotProductAttention:
         reference = NT(
             [
                 F.scaled_dot_product_attention(q, k, v, attn_mask=m, dropout_p=0.0)
-                for q, k, v, m in zip(query, key, value, masks)
+                for q, k, v, m in zip(query_elems, key_elems, value_elems, masks)
             ],
             **reference_options(query),
         )
@@ -4176,7 +4193,7 @@ class TestScaledDotProductAttention:
                     assert output.element_sizes().tolist() == [[length, 32] for length in query_lengths]
                     assert output.packed_offsets(device="cpu").tolist() == [0, *accumulate(query_lengths)]
                     assert output.ragged_level_offsets(0, device="cpu").tolist() == [0, *accumulate(query_lengths)]
-                    for actual, reference in zip(output, expected):
+                    for actual, reference in zip(output.unbind(0 if batch_first else 1), expected):
                         assert_close(actual, reference, atol=5e-3, rtol=2e-2)
 
                     # Consume the returned wrapper in eager code, exercising the
@@ -4234,9 +4251,10 @@ class TestScaledDotProductAttention:
 
     @staticmethod
     def _ragged_attention_reference(query, key, value, score_mod=None, scale=None):
-        scale = scale if scale is not None else query[0].shape[-1] ** -0.5
+        scale = scale if scale is not None else query.size(-1) ** -0.5
         outputs = []
-        for index, (q, k, v) in enumerate(zip(query, key, value)):
+        axis = 0 if query.batch_first else 1
+        for index, (q, k, v) in enumerate(zip(query.unbind(axis), key.unbind(axis), value.unbind(axis))):
             heads, q_len, _ = q.shape
             kv_len = k.shape[1]
             scores = (q @ k.transpose(-1, -2)) * scale
