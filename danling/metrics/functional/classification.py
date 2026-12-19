@@ -29,6 +29,8 @@ from torch import Tensor
 
 from danling.tensors import NestedTensor
 
+from ..state import _ranking_scores
+from .multilabel import _multilabel_ranking
 from .utils import infer_task, require_standard_multiclass_balanced_accuracy
 
 with try_import() as tm:
@@ -57,19 +59,34 @@ def _preprocess_for_task(
     num_labels: int | None,
     ignore_index: int | None,
     class_dim: int | None = None,
+    probabilities: bool = False,
+    ranking: bool = False,
 ) -> tuple[Tensor, Tensor]:
-    from ..preprocess import preprocess_binary, preprocess_multiclass, preprocess_multilabel
+    from ..preprocess import (
+        _label_observations,
+        _multiclass_observations,
+        _multilabel_observations,
+        preprocess_binary,
+        preprocess_multiclass,
+        preprocess_multilabel,
+    )
 
     if task == "binary":
+        if ranking:
+            scores, labels = _label_observations(input, target, ignore_index)
+            return _ranking_scores(scores), labels
         return preprocess_binary(input, target, ignore_index=ignore_index)
     if task == "multiclass":
         if num_classes is None:
             raise ValueError("num_classes is required for multiclass metrics")
-        return preprocess_multiclass(
-            input, target, num_classes=num_classes, ignore_index=ignore_index, class_dim=class_dim
-        )
+        # Argmax and top-k need the original order, even across softmax ties.
+        preprocess = preprocess_multiclass if probabilities else _multiclass_observations
+        return preprocess(input, target, num_classes=num_classes, ignore_index=ignore_index, class_dim=class_dim)
     if num_labels is None:
         raise ValueError("num_labels is required for multilabel metrics")
+    if ranking:
+        scores, labels = _multilabel_observations(input, target, num_labels, ignore_index)
+        return _ranking_scores(scores), labels
     return preprocess_multilabel(input, target, num_labels=num_labels, ignore_index=ignore_index)
 
 
@@ -104,7 +121,7 @@ class mcc(MetricFunc):
             return torch.tensor(float("nan"))
         tm.check()
         return tmcls.matthews_corrcoef(
-            state.preds,
+            state.scores if self.task == "multiclass" else state.preds,
             state.targets,
             task=self.task,
             threshold=self.threshold,
@@ -180,6 +197,8 @@ def auprc(
         num_labels=num_labels,
         ignore_index=ignore_index,
         class_dim=kwargs.pop("class_dim", None),
+        probabilities=True,
+        ranking=kwargs.get("thresholds") is None,
     )
     if resolved_task == "binary":
         return tmcls.binary_average_precision(preds, targets, ignore_index=ignore_index, **kwargs)
@@ -192,9 +211,11 @@ def auprc(
             ignore_index=ignore_index,
             **kwargs,
         )
-    return tmcls.multilabel_average_precision(
+    return _multilabel_ranking(
         preds,
         targets,
+        tmcls.multilabel_average_precision,
+        tmcls.binary_average_precision,
         num_labels=num_labels,
         average=average,
         ignore_index=ignore_index,
@@ -222,6 +243,8 @@ def auroc(
         num_labels=num_labels,
         ignore_index=ignore_index,
         class_dim=kwargs.pop("class_dim", None),
+        probabilities=True,
+        ranking=kwargs.get("thresholds") is None,
     )
     if resolved_task == "binary":
         return tmcls.binary_auroc(preds, targets, ignore_index=ignore_index, **kwargs)
@@ -234,9 +257,11 @@ def auroc(
             ignore_index=ignore_index,
             **kwargs,
         )
-    return tmcls.multilabel_auroc(
+    return _multilabel_ranking(
         preds,
         targets,
+        tmcls.multilabel_auroc,
+        tmcls.binary_auroc,
         num_labels=num_labels,
         average=average,
         ignore_index=ignore_index,

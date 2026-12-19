@@ -31,6 +31,7 @@ from danling.metrics.factory import (
     multilabel_metrics,
     regression_metrics,
 )
+from danling.metrics.functional import mcc, multiclass_accuracy, multiclass_auroc
 from danling.metrics.global_metrics import GlobalMetrics
 from danling.metrics.preprocess import preprocess_binary
 from danling.metrics.stream_metrics import StreamMetrics
@@ -59,6 +60,78 @@ def factory_case(request):
 
 
 class TestMetricFactories:
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    @pytest.mark.parametrize("from_logits", [True, None])
+    def test_binary_score_order(self, mode, from_logits):
+        metrics = binary_metrics(mode=mode, from_logits=from_logits, distributed=False)
+        metrics.update([100.0, 101.0], [0, 1])
+        assert metrics.avg["auroc"] == pytest.approx(1.0)
+        assert metrics.avg["auprc"] == pytest.approx(1.0)
+        metrics.update(torch.tensor([-1e-5, 1e-5], dtype=torch.float16), [0, 1])
+        assert metrics.val["acc"] == pytest.approx(1.0)
+        assert metrics.avg["auroc"] == pytest.approx(0.75 if mode == "global" else 1.0)
+
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    def test_unobserved_labels(self, mode):
+        metrics = multilabel_metrics(2, mode=mode, distributed=False)
+        metrics.update([[100.0, 0.0], [101.0, 1.0]], [[0, -100], [1, -100]])
+        assert metrics.avg["auroc"] == pytest.approx(1.0)
+        assert metrics.avg["auprc"] == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    def test_single_valid_sample(self, mode):
+        metrics = regression_metrics(mode=mode, distributed=False)
+        metrics.update([3.0, 5.0], [1.0, float("nan")])
+        for name in ("r2", "pearson", "spearman"):
+            assert torch.isnan(torch.as_tensor(metrics.val[name]))
+        assert metrics.val["mse"] == pytest.approx(4.0)
+        metrics.update([1.0, 2.0], [1.0, 2.0])
+        assert metrics.avg["mse"] == pytest.approx(4.0 / 3.0)
+
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    @pytest.mark.parametrize("from_logits", [None, True])
+    def test_multiclass_score_order(self, mode, from_logits):
+        metrics = multiclass_metrics(
+            3,
+            "micro",
+            multiclass_accuracy(3, average="micro"),
+            mcc(task="multiclass", num_classes=3),
+            multiclass_accuracy(3, average="micro", k=2, name="top2"),
+            mode=mode,
+            from_logits=from_logits,
+            distributed=False,
+        )
+        logits = torch.tensor([[0.0, 0.001, -5.0], [0.0, 1e-9, -5.0], [1e-9, 0.0, -5.0]], dtype=torch.bfloat16)
+        metrics.update(logits, torch.tensor([1, 1, 0]))
+        assert metrics.avg["acc"] == pytest.approx(1.0)
+        assert metrics.avg["mcc"] == pytest.approx(1.0)
+        metrics.update(torch.tensor([[0.0, 1e-9, 2.0], [1e-9, 0.0, 2.0]], dtype=torch.bfloat16), [1, 0])
+        assert metrics.val["top2"] == pytest.approx(1.0)
+        assert metrics.avg["top2"] == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    @pytest.mark.parametrize("ranking", [multiclass_auroc(3), multiclass_accuracy(3, k=2, name="top2")])
+    def test_rejected_indices(self, mode, ranking):
+        metrics = multiclass_metrics(
+            3, "micro", multiclass_accuracy(3, average="micro"), ranking, mode=mode, distributed=False
+        )
+        with pytest.raises(ValueError, match="class scores"):
+            metrics.update([0, 1, 2], [0, 1, 2])
+        metrics.update(torch.eye(3)[[1, 2, 0]], [0, 1, 2])
+        assert metrics.avg["acc"] == pytest.approx(0.0)
+
+    def test_unsigned_targets(self):
+        metrics = multiclass_metrics(256, "micro", multiclass_accuracy(256, average="micro"), distributed=False)
+        metrics.update(torch.tensor([0, 1], dtype=torch.uint8), torch.tensor([0, 156], dtype=torch.uint8))
+        assert metrics.avg["acc"] == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("mode", ["global", "stream"])
+    @pytest.mark.parametrize("from_logits,expected", [(True, 0.5), (False, 1.0)])
+    def test_explicit_score_scale(self, mode, from_logits, expected):
+        metrics = binary_metrics(mode=mode, distributed=False, from_logits=from_logits)
+        metrics.update([0.2, 0.9, -7.0], [0, 1, -100])
+        assert metrics.avg["acc"] == pytest.approx(expected)
+
     @pytest.mark.parametrize("mode,expected", [(None, GlobalMetrics), ("stream", StreamMetrics)])
     def test_mode(self, factory_case, mode, expected):
         metrics = factory_case.build(**({} if mode is None else {"mode": mode}))

@@ -73,7 +73,7 @@ def _call_tm_multiclass(
         kwargs["top_k"] = top_k
     if beta is not None:
         kwargs["beta"] = beta
-    return metric_fn(state.preds, state.targets, **kwargs)
+    return metric_fn(state.scores if use_top_k else state.preds, state.targets, **kwargs)
 
 
 class multiclass_accuracy(MetricFunc):
@@ -89,6 +89,7 @@ class multiclass_accuracy(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -118,6 +119,8 @@ class multiclass_accuracy(MetricFunc):
 
 
 class multiclass_auprc(MetricFunc):
+    requires_scores = True
+
     def __init__(
         self,
         num_classes: int,
@@ -149,6 +152,8 @@ class multiclass_auprc(MetricFunc):
 
 
 class multiclass_auroc(MetricFunc):
+    requires_scores = True
+
     def __init__(
         self,
         num_classes: int,
@@ -192,6 +197,7 @@ class multiclass_precision(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -233,6 +239,7 @@ class multiclass_recall(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -274,6 +281,7 @@ class multiclass_specificity(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -323,6 +331,7 @@ class multiclass_balanced_accuracy(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -412,6 +421,7 @@ class multiclass_hamming_loss(MetricFunc):
         self.num_classes = num_classes
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,
@@ -462,6 +472,7 @@ class multiclass_fbeta_score(MetricFunc):
         self.beta = beta
         self.average = average
         self.k = k
+        self.requires_scores = k != 1
         self.ignore_index = ignore_index
         super().__init__(
             name=name,

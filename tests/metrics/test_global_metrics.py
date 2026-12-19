@@ -32,6 +32,7 @@ from danling.metrics.functional import (
     MetricFunc,
     binary_accuracy,
     binary_auroc,
+    mcc,
     multiclass_accuracy,
     multiclass_balanced_accuracy,
     multiclass_f1_score,
@@ -83,6 +84,27 @@ def _updated_binary_metrics(num_batches: int = 3, batch_size: int = 6):
 
 
 class TestGlobalMetricsLocalBehavior:
+    def test_mixed_prediction_shapes(self):
+        metrics = GlobalMetrics(multiclass_accuracy(3), mcc(task="multiclass", num_classes=3), distributed=False)
+        metrics.update(torch.eye(3), [0, 1, 2])
+        with pytest.raises(ValueError, match="observation shapes"):
+            metrics.update([2, 1, 0], [0, 1, 2])
+        assert metrics.count == 3
+        assert metrics.avg["mcc"] == pytest.approx(1.0)
+        assert metrics.avg["acc"] == pytest.approx(1.0)
+
+    def test_class_indices(self):
+        metrics = GlobalMetrics(multiclass_accuracy(3, average="micro"), distributed=False)
+        metrics.update([0, 1, 2, 2, 0], [0, 1, 1, 2, -100])
+        assert metrics.avg["acc"] == pytest.approx(0.75)
+
+    @pytest.mark.parametrize("metric", [binary_accuracy, binary_auroc])
+    def test_ignored_score_scale(self, metric):
+        metrics = GlobalMetrics(metric(ignore_index=-1), distributed=False)
+        metrics.update([0.2, 0.9], [0, 1])
+        metrics.update([-7.0], [-1])
+        assert metrics.count == 2
+        assert metrics.avg[metric().name] == pytest.approx(1.0)
 
     def test_class_axis_alignment(self):
         scores = [torch.tensor([[10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]), torch.eye(3) * 10]
@@ -662,10 +684,14 @@ def _distributed_global_batch_worker(rank: int, world_size: int):
     with process_group("gloo", rank, world_size):
         metrics = GlobalMetrics(
             [binary_accuracy(), binary_auroc()],
-            preprocess=preprocess_binary,
             distributed=True,
             device="cpu",
         )
+
+        metrics.update(*(([0.2, 0.9], [0, 1]) if rank == 0 else ([-7.0], [-100])))
+        for reduction in (metrics.batch(), metrics.average()):
+            assert reduction["acc"] == pytest.approx(1.0)
+        metrics.reset()
 
         if rank == 0:
             logits = torch.tensor([0.2, 0.8], dtype=torch.float32)
@@ -851,11 +877,23 @@ def _distributed_uneven_metric_updates_worker(rank: int, world_size: int):
 
     with process_group("gloo", rank, world_size):
         metrics = GlobalMetrics(mse(), distributed=True, device="cpu")
-        metrics.update(torch.ones(2), torch.zeros(2))
+        metrics.update(torch.ones(2, dtype=torch.int32 if rank == 0 else torch.float32), torch.zeros(2))
+        assert_close(metrics.batch()["mse"], torch.tensor(1.0))
         assert_close(metrics.average()["mse"], torch.tensor(1.0))
         if rank == 0:
             metrics.update(torch.full((2,), 3.0), torch.zeros(2))
         assert_close(metrics.average()["mse"], torch.tensor(22.0 / 6.0))
+
+        mixed = GlobalMetrics(mcc(task="multiclass", num_classes=2), device="cpu")
+        mixed.update([0, 1] if rank == 0 else torch.eye(2), [0, 1])
+        for reduction in (mixed.batch, mixed.average):
+            with pytest.raises(ValueError, match="observation shapes"):
+                reduction()
+
+        accuracy = GlobalMetrics(multiclass_accuracy(2, average="micro"), device="cpu")
+        accuracy.update([0, 1] if rank == 0 else torch.eye(2) * 2, [0, 1])
+        assert accuracy.bat["acc"] == pytest.approx(1.0)
+        assert accuracy.avg["acc"] == pytest.approx(1.0)
 
 
 class TestDistributedGlobalMetrics:

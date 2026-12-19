@@ -37,6 +37,14 @@ ATOL = 1e-6
 
 
 class TestBasePreprocess:
+    @pytest.mark.parametrize("batch_first", [True, False])
+    def test_nested_class_vectors(self, batch_first):
+        scores = torch.eye(3)[:2]
+        labels = torch.arange(2)
+        predictions = NestedTensor(scores.unbind(), batch_first=batch_first)
+        actual = base_preprocess(predictions, NestedTensor(labels.unbind()))
+        torch.testing.assert_close(actual, (scores, labels))
+
     @pytest.mark.parametrize("tensor", [True, False], ids=["tensor", "list"])
     @pytest.mark.parametrize(
         "inputs,targets", [([0.1, 0.5, 0.9], [0, 1, 1]), ([[0.1, 0.2], [0.3, 0.4]], [[0, 1], [1, 0]])]
@@ -80,7 +88,7 @@ class TestBasePreprocess:
             base_preprocess(input_nested, target_tensor)
 
     def test_dense_nested_targets(self):
-        input_batch_tensor = torch.tensor([[0.1, 0.2, 0.0], [0.3, 0.4, 0.5]])
+        input_batch_tensor = torch.tensor([[0.1, 0.2, 0.0, 0.0], [0.3, 0.4, 0.5, 0.0]])
         target_nested = NestedTensor([torch.tensor([0, 1]), torch.tensor([1, 0, 1])])
         expected_result = torch.cat([input_batch_tensor[0, :2], input_batch_tensor[1, :3]])
         processed_input, processed_target = base_preprocess(input_batch_tensor, target_nested)
@@ -213,12 +221,59 @@ class TestBinaryPreprocess:
 
 
 class TestMulticlassPreprocess:
+    @pytest.mark.parametrize("invalid", [-1, 3, 0.5, float("nan")])
+    @pytest.mark.parametrize("predictions", [[1], [[0.1, 0.8, 0.1]]])
+    def test_invalid_target(self, invalid, predictions):
+        with raises(ValueError, match="Class indices"):
+            preprocess_multiclass(predictions, [invalid], 3)
+
+    @pytest.mark.parametrize("invalid", [-1, 4])
+    def test_invalid_class(self, invalid):
+        with raises(ValueError, match="Class indices"):
+            preprocess_multiclass([invalid], [0], 3)
+        actual = preprocess_multiclass([invalid, 1], [-100, 1], 3)
+        torch.testing.assert_close(actual, (torch.tensor([1]), torch.tensor([1])))
+
+    def test_nested_integer_scores(self):
+        scores = torch.eye(3, dtype=torch.long)
+        labels = torch.arange(3)
+        predictions = NestedTensor(scores.split([2, 1]))
+        targets = NestedTensor(labels[:, None].split([2, 1]))
+        actual = preprocess_multiclass(predictions, targets, 3)
+        torch.testing.assert_close(actual, (scores, labels))
+
+    @pytest.mark.parametrize("ragged_dims", [(0, 1), (1, 0)])
+    def test_packed_classes(self, ragged_dims):
+        labels = [torch.tensor([1, 0]), torch.tensor([2])]
+        scores = [torch.eye(3)[part] for part in labels]
+        predictions = NestedTensor(scores, ragged_dims=ragged_dims)
+        actual = preprocess_multiclass(predictions, NestedTensor(labels), 3)
+        torch.testing.assert_close(actual, (torch.cat(scores), torch.cat(labels)))
+
+    @pytest.mark.parametrize("length", [2, 4])
+    @pytest.mark.parametrize("nested_scores,nested_targets", [(True, False), (False, True), (True, True)])
+    def test_class_before_batch(self, length, nested_scores, nested_targets):
+        labels = [torch.arange(length) % 3, torch.tensor([2])]
+        scores = [torch.eye(3)[:, part] for part in labels]
+        predictions = NestedTensor(scores, batch_first=False)
+        targets = NestedTensor(labels, padding_value=-100)
+        actual = preprocess_multiclass(
+            predictions if nested_scores else predictions.tensor,
+            targets if nested_targets else targets.tensor,
+            num_classes=3,
+            class_dim=0,
+        )
+        torch.testing.assert_close(actual, (torch.cat(scores, dim=1).T, torch.cat(labels)))
+
     @pytest.mark.parametrize("batch_first", [True, False])
-    def test_padded_targets(self, batch_first):
+    @pytest.mark.parametrize("nested", [True, False])
+    def test_target_layout(self, batch_first, nested):
         target = torch.tensor([[1, 0, 2], [2, 0, -100]])
         labels = [target[0], target[1, :2]]
         scores = [torch.nn.functional.one_hot(part, 3).float() for part in labels]
-        if not batch_first:
+        if nested:
+            target = NestedTensor(labels, batch_first=not batch_first)
+        elif not batch_first:
             target = target.T
         predictions = NestedTensor(scores, batch_first=batch_first)
         actual = preprocess_multiclass(predictions, target, num_classes=3)
@@ -281,6 +336,10 @@ class TestMulticlassPreprocess:
 
 
 class TestMultilabelPreprocess:
+    def test_ignored_score_scale(self):
+        scores, labels = preprocess_multilabel([[0.2, -8.0], [0.8, 0.1]], [[0, -100], [1, 0]], num_labels=2)
+        torch.testing.assert_close(scores[labels != -100], torch.tensor([0.2, 0.8, 0.1]))
+
     def test_probabilities(self):
         inputs = torch.tensor([[0.1, 0.7, 0.2], [0.3, 0.3, 0.4], [0.6, 0.3, 0.1]])
         targets = torch.tensor([[0, 1, 0], [1, 0, 1], [1, 0, 0]])
@@ -389,6 +448,43 @@ class TestClassificationPreprocess:
 
 
 class TestTaskPreprocessors:
+    @pytest.mark.parametrize("preprocess", [preprocess_multilabel, preprocess_regression])
+    @pytest.mark.parametrize("nested_scores", [True, False])
+    def test_packed_outputs(self, preprocess, nested_scores):
+        scores = torch.arange(9).reshape(3, 3) / 10
+        labels = (scores > 0.5).float()
+        predictions = NestedTensor(scores.split([2, 1]), ragged_dims=(1, 0))
+        targets = NestedTensor(labels.split([2, 1]), ragged_dims=(1, 0))
+        actual = preprocess(
+            predictions if nested_scores else predictions.tensor, targets if not nested_scores else targets.tensor, 3
+        )
+        torch.testing.assert_close(actual, (scores, labels))
+
+    @pytest.mark.parametrize("nested_scores,nested_labels", [(True, True), (True, False), (False, True)])
+    @pytest.mark.parametrize("task", ["regression", "multilabel"])
+    def test_transposed_outputs(self, nested_scores, nested_labels, task):
+        scores = torch.arange(18, dtype=torch.float32).view(3, 2, 3) / 20
+        labels = (scores > 0.5).long()
+        if task == "regression":
+            labels = labels.float()
+            labels[0, 0, 1] = float("nan")
+            preprocess = preprocess_regression
+        else:
+            labels[0, 0] = -100
+            labels[1, 0, 1] = -100
+            preprocess = preprocess_multilabel
+
+        def transposed(values):
+            return NestedTensor([part.transpose(-2, -1) for part in values.split([2, 1])]).transpose(-2, -1)
+
+        predictions = transposed(scores)
+        targets = NestedTensor(labels.split([2, 1])) if nested_scores else transposed(labels)
+        actual = preprocess(
+            predictions if nested_scores else predictions.tensor, targets if nested_labels else targets.tensor, 3
+        )
+        expected = scores.reshape(-1, 3)[1:], labels.reshape(-1, 3)[1:]
+        torch.testing.assert_close(actual, expected)
+
     @pytest.mark.parametrize(
         "preprocess,options,input_shape,target_shape,ignored,expected_shapes",
         [

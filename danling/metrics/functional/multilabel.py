@@ -39,6 +39,40 @@ def _empty_state(state: MetricState) -> bool:
     return state.preds.numel() == 0 or state.targets.numel() == 0
 
 
+def _multilabel_ranking(
+    preds: Tensor,
+    targets: Tensor,
+    metric_fn: Callable,
+    binary_fn: Callable,
+    *,
+    num_labels: int | None,
+    ignore_index: int | None,
+    average: str | None,
+    **kwargs,
+) -> Tensor:
+    """Exclude unobserved columns from ranking reductions and keep their positions for per-label results."""
+    if num_labels is None:
+        raise ValueError("num_labels must be set for multilabel metrics.")
+    present = None
+    if ignore_index is not None and average != "micro":
+        present = (targets != ignore_index).any(dim=0)
+        if not present.all():
+            preds, targets = preds[:, present], targets[:, present]
+    count = preds.shape[1]
+    if count == 0:
+        shape = (num_labels,) if average in (None, "none") else ()
+        return preds.new_full(shape, float("nan"))
+    if count == 1:
+        value = binary_fn(preds[:, 0], targets[:, 0], ignore_index=ignore_index, **kwargs)
+    else:
+        value = metric_fn(preds, targets, num_labels=count, ignore_index=ignore_index, average=average, **kwargs)
+    if present is not None and count < num_labels and average in (None, "none"):
+        result = value.new_full((num_labels,), float("nan"))
+        result[present] = value
+        return result
+    return value
+
+
 def _call_tm_multilabel(
     state: MetricState,
     metric_fn: Callable[..., Tensor],
@@ -129,13 +163,16 @@ class multilabel_auprc(MetricFunc):
         )
 
     def __call__(self, state: MetricState) -> Tensor | float:
-        return _call_tm_multilabel(
-            state,
+        if _empty_state(state):
+            return torch.tensor(float("nan"))
+        return _multilabel_ranking(
+            state.ranking_scores,
+            state.targets,
             tmcls.multilabel_average_precision,
+            tmcls.binary_average_precision,
             num_labels=self.num_labels,
             ignore_index=self.ignore_index,
             average=self.average,
-            use_average=True,
         )
 
 
@@ -160,13 +197,16 @@ class multilabel_auroc(MetricFunc):
         )
 
     def __call__(self, state: MetricState) -> Tensor | float:
-        return _call_tm_multilabel(
-            state,
+        if _empty_state(state):
+            return torch.tensor(float("nan"))
+        return _multilabel_ranking(
+            state.ranking_scores,
+            state.targets,
             tmcls.multilabel_auroc,
+            tmcls.binary_auroc,
             num_labels=self.num_labels,
             ignore_index=self.ignore_index,
             average=self.average,
-            use_average=True,
         )
 
 

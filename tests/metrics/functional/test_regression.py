@@ -67,6 +67,12 @@ def assert_metric_close(actual, expected) -> None:
 
 
 class TestRegressionMetrics:
+    def test_half_precision_errors(self):
+        predictions = torch.tensor([300.0, 0.0], dtype=torch.float16)
+        state = MetricState(predictions, torch.zeros_like(predictions))
+        assert mse()(state) == pytest.approx(45000)
+        assert rmse()(state) == pytest.approx(45000**0.5)
+
     def test_metrics(self, device) -> None:
         preds = PREDS.to(device)
         targets = TARGETS.to(device)

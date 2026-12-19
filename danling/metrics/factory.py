@@ -103,6 +103,7 @@ def binary_metrics(
     *metric_funcs: MetricFunc,
     mode: str = "global",
     ignore_index: int | None = -100,
+    from_logits: bool | None = None,
     distributed: bool = True,
     device=None,
     preprocess: Callable | None = None,
@@ -115,6 +116,7 @@ def binary_metrics(
         mode: `"global"` for exact dataset-level metrics, `"stream"` for streaming batch-averaged metrics.
         *metric_funcs: Custom metric functions. When provided, defaults are not added.
         ignore_index: Value in target to ignore.
+        from_logits: Interpret scores as logits, probabilities, or infer their scale when None.
         distributed: Whether global metrics should synchronise across processes.
         device (torch.device | str | None): Optional device for global artifacts or stream-meter reductions.
         preprocess: Optional preprocess override passed to the metrics constructor.
@@ -134,7 +136,7 @@ def binary_metrics(
         mode,
         default_metric_funcs=default_metric_funcs,
         custom_metrics=metrics,
-        preprocess=partial(preprocess_binary, ignore_index=ignore_index),
+        preprocess=partial(preprocess_binary, ignore_index=ignore_index, from_logits=from_logits),
         custom_preprocess=preprocess,
         metric_funcs=metric_funcs,
         distributed=distributed,
@@ -149,6 +151,7 @@ def multiclass_metrics(
     mode: str = "global",
     ignore_index: int | None = -100,
     class_dim: int | None = None,
+    from_logits: bool | None = None,
     distributed: bool = True,
     device=None,
     preprocess: Callable | None = None,
@@ -163,6 +166,8 @@ def multiclass_metrics(
         mode: `"global"` or `"stream"`.
         *metric_funcs: Custom metric functions. When provided, defaults are not added.
         ignore_index: Value in target to ignore.
+        class_dim: Class axis in the original logical score tensor.
+        from_logits: Interpret scores as logits, probabilities, or infer their scale when None.
     """
     lazy_import.check()
     mode = _normalize_mode(mode)
@@ -179,7 +184,11 @@ def multiclass_metrics(
         default_metric_funcs=default_metric_funcs,
         custom_metrics=metrics,
         preprocess=partial(
-            preprocess_multiclass, num_classes=num_classes, ignore_index=ignore_index, class_dim=class_dim
+            preprocess_multiclass,
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            class_dim=class_dim,
+            from_logits=from_logits,
         ),
         custom_preprocess=preprocess,
         metric_funcs=metric_funcs,
@@ -194,6 +203,7 @@ def multilabel_metrics(
     *metric_funcs: MetricFunc,
     mode: str = "global",
     ignore_index: int | None = -100,
+    from_logits: bool | None = None,
     distributed: bool = True,
     device=None,
     preprocess: Callable | None = None,
@@ -208,6 +218,7 @@ def multilabel_metrics(
         mode: `"global"` or `"stream"`.
         *metric_funcs: Custom metric functions. When provided, defaults are not added.
         ignore_index: Value in target to ignore.
+        from_logits: Interpret scores as logits, probabilities, or infer their scale when None.
     """
     lazy_import.check()
     mode = _normalize_mode(mode)
@@ -223,7 +234,9 @@ def multilabel_metrics(
         mode,
         default_metric_funcs=default_metric_funcs,
         custom_metrics=metrics,
-        preprocess=partial(preprocess_multilabel, num_labels=num_labels, ignore_index=ignore_index),
+        preprocess=partial(
+            preprocess_multilabel, num_labels=num_labels, ignore_index=ignore_index, from_logits=from_logits
+        ),
         custom_preprocess=preprocess,
         metric_funcs=metric_funcs,
         distributed=distributed,

@@ -89,6 +89,14 @@ MULTILABEL_TARGETS = torch.tensor(
 NUM_LABELS = 3
 
 
+@pytest.mark.parametrize("metric", [auroc, auprc])
+def test_saturated_scores(metric):
+    scores = torch.tensor([100.0, 101.0])
+    targets = torch.tensor([0, 1])
+    assert metric(scores, targets) == pytest.approx(1.0)
+    assert metric(scores.repeat(2, 1).T, torch.tensor([[0, -100], [1, -100]]), num_labels=2) == pytest.approx(1.0)
+
+
 def assert_metric_close(actual: Tensor | float, expected: Tensor | float) -> None:
     assert_close(
         torch.as_tensor(actual),
@@ -390,6 +398,11 @@ DISPATCH_CASES: list[tuple[str, Callable, dict, Callable, Callable, Callable]] =
 
 
 class TestClassificationDispatch:
+    def test_multiclass_score_order(self):
+        logits = torch.tensor([[0.0, 1e-9, -5.0], [1e-9, 0.0, -5.0]], dtype=torch.bfloat16)
+        actual = accuracy(logits, torch.tensor([1, 0]), num_classes=3, average="micro")
+        assert actual == pytest.approx(1.0)
+
     @pytest.mark.parametrize(
         "metric_fn,options,references",
         [
