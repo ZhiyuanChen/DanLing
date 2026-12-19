@@ -162,6 +162,19 @@ CONF_MAT_CASES: list[tuple[str, Callable, Callable]] = [
 
 
 class TestMultilabelMetrics:
+    @pytest.mark.parametrize("metric", [multilabel_auroc, multilabel_auprc])
+    @pytest.mark.parametrize("average", [None, "micro", "macro", "weighted"])
+    def test_unobserved_label(self, metric, average):
+        state = MetricState(
+            torch.tensor([[0.9, 0.9, 0.1], [0.1, 0.2, 0.9]]),
+            torch.tensor([[1, -100, 0], [0, -100, 1]]),
+        )
+        value = metric(3, average=average)(state)
+        if average is None:
+            assert_close(value, torch.tensor([1.0, float("nan"), 1.0]), equal_nan=True)
+        else:
+            assert value == pytest.approx(1.0)
+
     @pytest.mark.parametrize("name,metric,expected_fn", CONF_MAT_CASES)
     def test_confmat_metrics(self, name: str, metric, expected_fn: Callable, device) -> None:
         del name

@@ -28,14 +28,24 @@ from torch import Tensor
 from torchmetrics.functional.classification import confusion_matrix as tm_confusion_matrix
 
 
+def _ranking_scores(scores: Tensor) -> Tensor:
+    """Map binary logits to [0, 1] without creating ties through sigmoid saturation."""
+    if scores.is_floating_point() and not bool(((scores < 0) | (scores > 1)).any()):
+        return scores
+    values, ranks = torch.unique(scores, sorted=True, return_inverse=True)
+    return ranks.double() / max(1, values.numel() - 1)
+
+
 class MetricState:
-    def __init__(self, preds: Any, targets: Any, confmat: Tensor | None = None) -> None:
+    def __init__(self, preds: Any, targets: Any, confmat: Tensor | None = None, *, scores: Any = None) -> None:
         self.preds = preds
+        self.scores = preds if scores is None else scores
         self.targets = targets
         self.confmat = confmat
 
     @classmethod
     def from_requirements(cls, preds: Any, targets: Any, requirements: Any = None) -> MetricState:
+        cls.validate_scores(preds, targets, requirements)
         return cls(preds=preds, targets=targets, confmat=cls.compute_confmat(preds, targets, requirements))
 
     @staticmethod
@@ -61,6 +71,7 @@ class MetricState:
 
         requirements: dict[str, Any] = {
             "preds_targets": False,
+            "requires_scores": False,
             "confmat": False,
             "task": None,
             "num_classes": None,
@@ -72,27 +83,30 @@ class MetricState:
         for metric in metric_funcs:
             if cls._requirement_get(metric, "preds_targets", False):
                 requirements["preds_targets"] = True
+            if cls._requirement_get(metric, "requires_scores", False):
+                requirements["requires_scores"] = True
+            # Ranking metrics need the same observation layout and mask as
+            # confusion-matrix metrics, even when no matrix is requested.
+            for key in ("task", "num_classes", "num_labels", "ignore_index"):
+                requirements[key] = cls._merge_scalar(requirements[key], cls._requirement_get(metric, key), key)
             if cls._requirement_get(metric, "confmat", False):
                 requirements["confmat"] = True
-                requirements["task"] = cls._merge_scalar(
-                    requirements["task"], cls._requirement_get(metric, "task"), "task"
-                )
-                requirements["num_classes"] = cls._merge_scalar(
-                    requirements["num_classes"], cls._requirement_get(metric, "num_classes"), "num_classes"
-                )
-                requirements["num_labels"] = cls._merge_scalar(
-                    requirements["num_labels"], cls._requirement_get(metric, "num_labels"), "num_labels"
-                )
                 requirements["threshold"] = cls._merge_scalar(
                     requirements["threshold"], cls._requirement_get(metric, "threshold"), "threshold"
-                )
-                requirements["ignore_index"] = cls._merge_scalar(
-                    requirements["ignore_index"], cls._requirement_get(metric, "ignore_index"), "ignore_index"
                 )
 
         if requirements["confmat"] and requirements["task"] is None:
             raise ValueError("Confusion matrix computation requires a task to be specified.")
         return requirements
+
+    @classmethod
+    def validate_scores(cls, preds: Any, targets: Any, requirements: Any) -> None:
+        if (
+            cls._requirement_get(requirements, "task") == "multiclass"
+            and cls._requirement_get(requirements, "requires_scores")
+            and preds.ndim == targets.ndim
+        ):
+            raise ValueError("Ranking and top-k metrics require class scores, got class indices")
 
     @classmethod
     def compute_confmat(cls, preds: Any, targets: Any, requirements: Any = None) -> Tensor | None:
@@ -124,6 +138,10 @@ class MetricState:
         if self.confmat is None:
             raise ValueError(f"{task} confusion-matrix stats require state.confmat.")
         return self.confmat.to(torch.float)
+
+    @cached_property
+    def ranking_scores(self) -> Tensor:
+        return _ranking_scores(self.scores)
 
     @cached_property
     def multiclass_stats(self) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:

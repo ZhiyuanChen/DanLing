@@ -30,7 +30,7 @@ from danling.tensors import NestedTensor
 
 from .average_meter import AverageMeter, AverageMeters
 from .functional.utils import MetricFunc
-from .preprocess import Preprocess, base_preprocess
+from .preprocess import Preprocess, _metric_observations, _metric_preprocess, _probabilities, base_preprocess
 from .state import MetricState
 from .utils import infer_metric_name, iter_metric_funcs, merge_metric_entries
 
@@ -263,7 +263,7 @@ class StreamMetrics(AverageMeters):
             named[name] = metric
 
         meters = merge_metric_entries(positional, named)
-        self.setattr("preprocess", preprocess)
+        self.setattr("_preprocess", preprocess)
         self.setattr("distributed", distributed)
         self.setattr("device", torch.device(device) if device is not None else None)
         try:
@@ -314,12 +314,18 @@ class StreamMetrics(AverageMeters):
                 the inferred batch size.
         """
 
-        input, target = self.preprocess(input, target)
+        observations, task, from_logits = self._observations
+        input, target = observations(input, target)
         if isinstance(input, (Tensor, NestedTensor)):
             input = input.detach()
         if isinstance(target, (Tensor, NestedTensor)):
             target = target.detach()
-        state = self._build_state(input, target)
+        MetricState.validate_scores(input, target, self._requirements)
+        scores = input
+        if task is not None:
+            input = _probabilities(input, task, from_logits)
+        confmat = MetricState.compute_confmat(scores if task == "multiclass" else input, target, self._requirements)
+        state = MetricState(input, target, confmat, scores=scores)
         for meter in self.values():
             if isinstance(meter, MetricMeter):
                 meter._update_state(state, n=n)
@@ -338,13 +344,8 @@ class StreamMetrics(AverageMeters):
 
     def _refresh_requirements(self) -> None:
         self.setattr("_requirements", self._collect_requirements_from_meters())
-
-    def _build_state(
-        self,
-        input: Tensor | NestedTensor | Sequence,
-        target: Tensor | NestedTensor | Sequence,
-    ) -> MetricState:
-        return MetricState.from_requirements(input, target, self._requirements)
+        self.setattr("preprocess", _metric_preprocess(self._preprocess, self._requirements))
+        self.setattr("_observations", _metric_observations(self.preprocess))
 
     # Formatting helpers
     def __repr__(self):

@@ -64,6 +64,11 @@ def _empty_regression_values(num_outputs: int, reference: Tensor) -> Tensor:
     return reference.new_full(shape, float("nan"))
 
 
+def _undefined_score(targets: Tensor, multioutput: str) -> Tensor:
+    shape = targets.shape[1:] if multioutput == "raw_values" else ()
+    return torch.full(shape, float("nan"), device=targets.device)
+
+
 def _mean_regression_error(preds: Tensor, targets: Tensor, num_outputs: int, *, squared: bool) -> Tensor:
     """Compute scalar or per-output error without relying on TorchMetrics' versioned signature."""
     if preds.shape != targets.shape:
@@ -77,6 +82,8 @@ def _mean_regression_error(preds: Tensor, targets: Tensor, num_outputs: int, *, 
             f"but got {tuple(preds.shape)}."
         )
 
+    if preds.dtype in (torch.float16, torch.bfloat16):
+        preds = preds.float()
     error = preds - targets
     error = error.square() if squared else error.abs()
     return error.mean() if num_outputs == 1 else error.mean(dim=0)
@@ -88,8 +95,8 @@ class pearson(MetricFunc):
         super().__init__(name=name, preds_targets=True, task="regression")
 
     def __call__(self, state: MetricState) -> Tensor | float:
-        if state.preds.numel() == 0 or state.targets.numel() == 0:
-            return torch.tensor(float("nan"))
+        if state.targets.ndim == 0 or state.targets.shape[0] < 2:
+            return _undefined_score(state.targets, self.multioutput)
         tm.check()
         pearson = tmreg.pearson_corrcoef(state.preds, state.targets)
         return _reduce_correlation(pearson, state.targets, self.multioutput)
@@ -101,8 +108,8 @@ class spearman(MetricFunc):
         super().__init__(name=name, preds_targets=True, task="regression")
 
     def __call__(self, state: MetricState) -> Tensor | float:
-        if state.preds.numel() == 0 or state.targets.numel() == 0:
-            return torch.tensor(float("nan"))
+        if state.targets.ndim == 0 or state.targets.shape[0] < 2:
+            return _undefined_score(state.targets, self.multioutput)
         tm.check()
         spearman = tmreg.spearman_corrcoef(state.preds, state.targets)
         return _reduce_correlation(spearman, state.targets, self.multioutput)
@@ -114,8 +121,8 @@ class r2_score(MetricFunc):
         super().__init__(name=name, preds_targets=True, task="regression")
 
     def __call__(self, state: MetricState) -> Tensor | float:
-        if state.preds.numel() == 0 or state.targets.numel() == 0:
-            return torch.tensor(float("nan"))
+        if state.targets.ndim == 0 or state.targets.shape[0] < 2:
+            return _undefined_score(state.targets, self.multioutput)
         tm.check()
         return tmreg.r2_score(state.preds, state.targets, multioutput=self.multioutput)
 

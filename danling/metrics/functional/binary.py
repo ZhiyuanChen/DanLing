@@ -122,7 +122,7 @@ class binary_auroc(_BinaryMetricBase):
     def __call__(self, state: MetricState) -> Tensor | float:
         if self._is_empty(state):
             return self._nan()
-        return tm_binary_auroc(state.preds, state.targets, ignore_index=self.ignore_index)
+        return tm_binary_auroc(state.ranking_scores, state.targets, ignore_index=self.ignore_index)
 
 
 class binary_auprc(_BinaryMetricBase):
@@ -136,7 +136,7 @@ class binary_auprc(_BinaryMetricBase):
     def __call__(self, state: MetricState) -> Tensor | float:
         if self._is_empty(state):
             return self._nan()
-        return tm_binary_auprc(state.preds, state.targets, ignore_index=self.ignore_index)
+        return tm_binary_auprc(state.ranking_scores, state.targets, ignore_index=self.ignore_index)
 
 
 class binary_precision(_BinaryConfmatMetric):

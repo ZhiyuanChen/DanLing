@@ -40,6 +40,7 @@ from danling.metrics.preprocess import (
     preprocess_regression,
 )
 from danling.metrics.stream_metrics import MetricMeter, StreamMetrics
+from danling.tensors import NestedTensor
 
 from .utils import ATOL, RTOL, process_group, require_nccl_cuda, run_distributed
 
@@ -256,6 +257,18 @@ class TestMetricMeter:
 
 
 class TestStreamMetrics:
+    def test_nested_score_callable(self):
+        scores = NestedTensor([torch.eye(3)[:2], torch.eye(3)[2:]])
+        labels = NestedTensor([torch.tensor([0, 1]), torch.tensor([2])])
+        metrics = StreamMetrics(acc=lambda pred, target: (pred.argmax(-1) == target).float().mean())
+        metrics.update(scores, labels)
+        assert metrics.avg["acc"] == pytest.approx(1.0)
+
+    def test_class_indices(self):
+        metrics = StreamMetrics(multiclass_accuracy(3, average="micro"))
+        metrics.update([0, 1, 2, 2, 0], [0, 1, 1, 2, -100])
+        assert metrics.avg["acc"] == pytest.approx(0.75)
+
     @pytest.mark.parametrize("metric,preprocess,batches", CHUNKED_UPDATE_CASES)
     def test_chunked_updates(self, metric, preprocess, batches, device):
         stream = StreamMetrics(metric, preprocess=preprocess, distributed=False, device=device)

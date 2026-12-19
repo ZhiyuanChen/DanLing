@@ -21,11 +21,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from functools import partial
 
 import torch
 from torch import Tensor
 
 from danling.tensors import NestedTensor
+from danling.tensors.ops import _aligned_values, _get_batch_dim, _translate_non_batch_dim
 
 from .functional.utils import infer_task
 
@@ -111,43 +113,46 @@ def _coerce_to_tensor_like(value: Tensor | NestedTensor | Sequence) -> Tensor | 
     raise TypeError(f"Unsupported input type: {type(value)}")
 
 
+def _dense_observations(reference: NestedTensor, tensor: Tensor) -> Tensor:
+    """Read valid rows from a padded tensor, retaining any extra score axis."""
+    batch = _get_batch_dim(reference)
+    if tensor.ndim < reference.ndim or tensor.size(batch) != reference.size(batch):
+        raise ValueError("Expected a padded tensor with matching batch size")
+    if any(size < extent for size, extent in zip(tensor.shape, reference.shape)):
+        raise ValueError("Padded tensor does not cover the nested observations")
+    indices = reference._packed_dense_index(device=tensor.device, match_static=True)
+    return tensor.movedim(batch, 0)[indices]
+
+
 def _align_nested_tensors(
     input: Tensor | NestedTensor,
     target: Tensor | NestedTensor,
+    class_dim: int | None = None,
 ) -> tuple[Tensor, Tensor]:
-    if isinstance(input, NestedTensor) and isinstance(target, NestedTensor):
-        if len(input) != len(target):
-            raise ValueError("Metric prediction and target batches must contain the same number of samples")
-        input_shapes = [tuple(part.shape) for part in input]
-        target_shapes = [tuple(part.shape) for part in target]
-        if any(
-            left != right
-            and not (
-                len(left) == len(right) + 1
-                and any(left[:axis] + left[axis + 1 :] == right for axis in range(len(left)))
-            )
-            for left, right in zip(input_shapes, target_shapes)
-        ):
-            raise ValueError("Metric predictions and targets must have matching per-sample observation shapes")
-        if (
-            input._ragged_dims != target._ragged_dims
-            or input._permutation[: len(target._permutation)] != target._permutation
-        ):
-            # Unusual storage orders need a common logical row order before flattening.
-            input = NestedTensor(list(input), batch_first=input.batch_first)
-            target = NestedTensor(list(target), batch_first=target.batch_first)
-    if isinstance(input, NestedTensor) or isinstance(target, NestedTensor):
-        if isinstance(input, NestedTensor) and not isinstance(target, NestedTensor):
-            target = input.nested_like(target, strict=False)
-        elif isinstance(target, NestedTensor) and not isinstance(input, NestedTensor):
-            input = target.nested_like(input, strict=False)
-        if isinstance(input, NestedTensor):
-            input = input.values()
+    if (
+        isinstance(target, NestedTensor)
+        and target.ndim == input.ndim + 1
+        and target.size(-1) == 1
+        and _get_batch_dim(target) != target.ndim - 1
+    ):
+        target = target.squeeze(-1)
+    if isinstance(input, NestedTensor):
+        reference = input
+        if input.ndim == target.ndim + 1:
+            # A callable may consume a vector of scores for each scalar label.
+            if class_dim is None:
+                class_dim = 1 - _get_batch_dim(input) if input.ndim == 2 else input.ndim - 1
+                if _translate_non_batch_dim(input, class_dim) in input.ragged_dims:
+                    _class_axis(input, target, input.size(class_dim), class_dim)
+            reference = input.select(class_dim, 0)
+            scores = _output_values(input, input._logical_static_order(input.values()), class_dim)
+        else:
+            scores = input._logical_static_order(input.values())
         if isinstance(target, NestedTensor):
-            target = target.values()
-
-    if not isinstance(input, Tensor) or not isinstance(target, Tensor):
-        raise TypeError("base_preprocess expects tensors after alignment")
+            return scores, reference._logical_static_order(_aligned_values(reference, target))
+        return scores, _dense_observations(reference, target)
+    if isinstance(target, NestedTensor):
+        return _dense_observations(target, input), target._logical_static_order(target.values())
     return input, target
 
 
@@ -157,16 +162,43 @@ def _apply_mask(input: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, Te
     return input[mask], target[mask]
 
 
+def _output_observations(
+    input: Tensor | NestedTensor | Sequence,
+    target: Tensor | NestedTensor | Sequence,
+    num_outputs: int,
+) -> tuple[Tensor, Tensor]:
+    if num_outputs == 1:
+        return base_preprocess(input, target)
+    input = _coerce_to_tensor_like(input)
+    target = _coerce_to_tensor_like(target)
+    scores, labels = _align_nested_tensors(input, target)
+    reference = input if isinstance(input, NestedTensor) else target
+    if (
+        isinstance(reference, NestedTensor)
+        and input.ndim == target.ndim
+        and _get_batch_dim(reference) != reference.ndim - 1
+        and reference.size(-1) == num_outputs
+    ):
+        # Packed order can interleave columns from different observations.
+        dim = _translate_non_batch_dim(reference, -1)
+        if dim in reference.ragged_dims:
+            if not bool((reference._physical_shape[:, dim] == num_outputs).all()):
+                raise ValueError("Expected a uniform output dimension")
+            return _output_values(reference, scores, -1), _output_values(reference, labels, -1)
+    return scores, labels
+
+
 def preprocess_regression(
     input: Tensor | NestedTensor | Sequence,
     target: Tensor | NestedTensor | Sequence,
     num_outputs: int = 1,
     ignore_nan: bool = True,
 ) -> tuple[Tensor, Tensor]:
-    input, target = base_preprocess(input, target, ignore_nan=False, ignore_index=None)
+    input, target = _output_observations(input, target, num_outputs)
     if not target.is_floating_point():
         raise TypeError(f"Regression targets must be floating point tensors, but got {target.dtype}.")
-    input = input.to(target.dtype)
+    dtype = torch.promote_types(torch.float32, torch.promote_types(input.dtype, target.dtype))
+    input, target = input.to(dtype), target.to(dtype)
 
     if num_outputs <= 0:
         raise ValueError(f"num_outputs must be positive, but got {num_outputs!r}")
@@ -209,7 +241,7 @@ def preprocess_classification(
     raise ValueError(f"Invalid task: {task}")
 
 
-def preprocess_binary(
+def _label_observations(
     input: Tensor | NestedTensor | Sequence,
     target: Tensor | NestedTensor | Sequence,
     ignore_index: int | None = -100,
@@ -219,9 +251,130 @@ def preprocess_binary(
     if ignore_index is not None:
         mask = target != ignore_index
         input, target = input[mask], target[mask]
-    if input.numel() > 0 and (input.max() > 1 or input.min() < 0):
-        input = input.sigmoid()
     return input, target
+
+
+def _has_logits(scores: Tensor, task: str, from_logits: bool | None) -> bool:
+    if task == "multiclass" and scores.ndim == 1 and not scores.is_floating_point():
+        if from_logits is not None:
+            raise ValueError("from_logits requires class scores, got class indices")
+        return False
+    if from_logits:
+        return True
+    outside = scores.numel() > 0 and bool((scores > 1).any() | (scores < 0).any())
+    if outside and from_logits is False:
+        raise ValueError("Expected probabilities in [0, 1] when from_logits=False")
+    return outside
+
+
+def _probabilities(scores: Tensor, task: str, from_logits: bool | None) -> Tensor:
+    if not _has_logits(scores, task, from_logits):
+        return scores
+    if scores.dtype in (torch.float16, torch.bfloat16):
+        scores = scores.float()
+    if task == "multiclass":
+        return scores.softmax(dim=-1)
+    return scores.sigmoid()
+
+
+def preprocess_binary(
+    input: Tensor | NestedTensor | Sequence,
+    target: Tensor | NestedTensor | Sequence,
+    ignore_index: int | None = -100,
+    from_logits: bool | None = None,
+) -> tuple[Tensor, Tensor]:
+    input, target = _label_observations(input, target, ignore_index)
+    return _probabilities(input, "binary", from_logits), target
+
+
+def _class_axis(input: Tensor, target: Tensor, num_classes: int, class_dim: int | None) -> int:
+    """Identify the class axis in the original logical coordinates."""
+
+    def matches(axis: int) -> bool:
+        if input.shape[axis] != num_classes:
+            return False
+        if isinstance(input, NestedTensor):
+            batch = _get_batch_dim(input)
+            if axis == batch:
+                return False
+            dim = _translate_non_batch_dim(input, axis)
+            if dim in input.ragged_dims and not bool((input._physical_shape[:, dim] == num_classes).all()):
+                return False
+            if isinstance(target, NestedTensor):
+                sizes = input._max_physical_dims()
+                return sizes[:dim] + sizes[dim + 1 :] == target._max_physical_dims()
+        return input.shape[:axis] + input.shape[axis + 1 :] == target.shape
+
+    if class_dim is not None:
+        if not -input.ndim <= class_dim < input.ndim:
+            raise IndexError(f"class_dim {class_dim} out of range for {input.ndim} dimensions")
+        axis = class_dim % input.ndim
+        if matches(axis):
+            return axis
+    else:
+        candidates = [axis for axis in range(input.ndim) if matches(axis)]
+        if len(candidates) == 1 or (candidates and candidates[-1] == input.ndim - 1):
+            return candidates[-1]
+    raise ValueError("Expected a non-batch class_dim of size num_classes with matching target axes")
+
+
+def _output_values(input: NestedTensor, scores: Tensor, axis: int) -> Tensor:
+    """Keep outputs last, including a uniform axis packed with observation positions."""
+    dim = _translate_non_batch_dim(input, axis)
+    if dim not in input.ragged_dims:
+        return scores.movedim(1 + sorted(input._static_dims).index(dim), -1)
+
+    num_classes = input.size(axis)
+    trailing = input.ragged_dims[input.ragged_dims.index(dim) + 1 :]
+    if trailing:
+        # Transpose each [classes, positions] block using its sample's actual stride.
+        batch, local = input._packed_batch_local_indices()
+        stride = input._physical_shape[:, list(trailing)].prod(1).to(scores.device)[batch]
+        offset = local % (num_classes * stride)
+        rows = input._packed_flat_index() - offset + (offset % num_classes) * stride + offset // num_classes
+        scores = scores[rows]
+    return scores.unflatten(0, (-1, num_classes)).movedim(1, -1)
+
+
+def _class_indices(labels: Tensor, num_classes: int) -> Tensor:
+    indices = labels.long()
+    if bool(((indices < 0) | (indices >= num_classes) | (labels != indices)).any()):
+        raise ValueError(f"Class indices must be integers in [0, {num_classes})")
+    return indices
+
+
+def _multiclass_observations(
+    input: Tensor | NestedTensor | Sequence,
+    target: Tensor | NestedTensor | Sequence,
+    num_classes: int,
+    ignore_index: int | None = -100,
+    class_dim: int | None = None,
+) -> tuple[Tensor, Tensor]:
+    input = _coerce_to_tensor_like(input)
+    target = _coerce_to_tensor_like(target)
+    # Compare ignore_index and num_classes in a wide integer type. For example,
+    # uint8 comparisons can wrap the default ignore_index to class 156.
+    if not target.is_floating_point():
+        target = target.long()
+    if class_dim is None and not input.is_floating_point() and input.ndim == target.ndim:
+        if isinstance(input, NestedTensor) and isinstance(target, NestedTensor):
+            same_shape = input._max_physical_dims() == target._max_physical_dims()
+        else:
+            same_shape = input.shape == target.shape
+        if same_shape:
+            indices, labels = _label_observations(input, target, ignore_index)
+            return _class_indices(indices, num_classes), _class_indices(labels, num_classes)
+    if input.ndim == target.ndim and target.ndim and target.size(-1) == 1:
+        target = target.squeeze(-1)
+    axis = _class_axis(input, target, num_classes, class_dim)
+    if not isinstance(input, NestedTensor):
+        input = input.movedim(axis, -1)
+    input, target = _align_nested_tensors(input, target, class_dim=axis)
+    input, target = input.reshape(-1, num_classes), target.flatten()
+    if ignore_index is not None:
+        mask = target != ignore_index
+        input, target = input[mask], target[mask]
+    return input, _class_indices(target, num_classes)
 
 
 def preprocess_multiclass(
@@ -230,61 +383,28 @@ def preprocess_multiclass(
     num_classes: int,
     ignore_index: int | None = -100,
     class_dim: int | None = None,
+    from_logits: bool | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Flatten class scores, inferring an unambiguous class axis from target geometry.
+    """Flatten class indices or scores. Specify class_dim for ambiguous non-last class axes."""
+    input, target = _multiclass_observations(input, target, num_classes, ignore_index, class_dim)
+    return _probabilities(input, "multiclass", from_logits), target
 
-    Ambiguous shapes retain the historical last-axis convention. Supply class_dim
-    explicitly when a spatial axis has the same extent as the class axis.
-    """
-    input = _coerce_to_tensor_like(input)
-    target = _coerce_to_tensor_like(target)
-    if isinstance(input, NestedTensor):
-        targets = list(target) if isinstance(target, NestedTensor) else None
-        parts = list(input)
-        if parts:
-            candidates = [
-                axis
-                for axis in range(parts[0].ndim)
-                if all(
-                    part.shape[axis] == num_classes
-                    and (targets is None or part.shape[:axis] + part.shape[axis + 1 :] == targets[i].shape)
-                    for i, part in enumerate(parts)
-                )
-            ]
-            axis = class_dim
-            if axis is not None:
-                axis = axis % input.dim()
-                batch_dim = 0 if input.batch_first else 1
-                if axis == batch_dim:
-                    raise ValueError("The class axis cannot be the NestedTensor batch axis")
-                axis -= int(axis > batch_dim)
-            else:
-                axis = candidates[0] if len(candidates) == 1 else parts[0].ndim - 1
-            if any(part.shape[axis] != num_classes for part in parts):
-                raise ValueError("The class axis must have num_classes entries")
-            if axis != parts[0].ndim - 1:
-                input = NestedTensor([part.movedim(axis, -1) for part in parts], batch_first=input.batch_first)
-        if not isinstance(target, NestedTensor) and target.ndim == input.ndim - 1:
-            # Labels follow the observation axes, excluding the class scores.
-            class_axis = 0 if input.ndim == 2 and not input.batch_first else -1
-            target = input.select(class_axis, 0).nested_like(target, strict=False)
-    elif input.ndim == target.ndim + 1:
-        candidates = [
-            axis
-            for axis in range(input.ndim)
-            if input.shape[axis] == num_classes and input.shape[:axis] + input.shape[axis + 1 :] == target.shape
-        ]
-        axis = class_dim if class_dim is not None else (candidates[0] if len(candidates) == 1 else -1)
-        if input.shape[axis] != num_classes:
-            raise ValueError("The class axis must have num_classes entries")
-        input = input.movedim(axis, -1)
-    input, target = base_preprocess(input, target, ignore_index=None, ignore_nan=False)
-    input, target = input.reshape(-1, num_classes), target.flatten()
+
+def _multilabel_observations(
+    input: Tensor | NestedTensor | Sequence,
+    target: Tensor | NestedTensor | Sequence,
+    num_labels: int,
+    ignore_index: int | None = -100,
+) -> tuple[Tensor, Tensor]:
+    input, target = _output_observations(input, target, num_labels)
+    input, target = input.reshape(-1, num_labels), target.reshape(-1, num_labels)
     if ignore_index is not None:
-        mask = target != ignore_index
-        input, target = input[mask], target[mask]
-    if input.numel() > 0 and (input.max() > 1 or input.min() < 0):
-        input = input.softmax(dim=-1)
+        # Preserve per-label ignore markers for partially valid samples, but
+        # drop rows that are entirely ignored to avoid storing pure padding.
+        valid = target != ignore_index
+        input = input.masked_fill(~valid & ~((input >= 0) & (input <= 1)), 0)
+        row_mask = valid.any(dim=-1)
+        input, target = input[row_mask], target[row_mask]
     return input, target
 
 
@@ -293,14 +413,37 @@ def preprocess_multilabel(
     target: Tensor | NestedTensor | Sequence,
     num_labels: int,
     ignore_index: int | None = -100,
+    from_logits: bool | None = None,
 ) -> tuple[Tensor, Tensor]:
-    input, target = base_preprocess(input, target, ignore_index=None, ignore_nan=False)
-    input, target = input.reshape(-1, num_labels), target.reshape(-1, num_labels)
-    if ignore_index is not None:
-        # Preserve per-label ignore markers for partially valid samples, but
-        # drop rows that are entirely ignored to avoid storing pure padding.
-        row_mask = (target != ignore_index).any(dim=-1)
-        input, target = input[row_mask], target[row_mask]
-    if input.numel() > 0 and (input.max() > 1 or input.min() < 0):
-        input = input.sigmoid()
-    return input, target
+    input, target = _multilabel_observations(input, target, num_labels, ignore_index)
+    return _probabilities(input, "multilabel", from_logits), target
+
+
+_CLASSIFICATION: dict[str, tuple[Callable, Callable]] = {
+    "binary": (preprocess_binary, _label_observations),
+    "multiclass": (preprocess_multiclass, _multiclass_observations),
+    "multilabel": (preprocess_multilabel, _multilabel_observations),
+}
+
+
+def _metric_preprocess(preprocess: Preprocess, requirements: dict | None) -> Preprocess:
+    if preprocess is not base_preprocess or not requirements or requirements["task"] not in _CLASSIFICATION:
+        return preprocess
+    task = requirements["task"]
+    options = {"ignore_index": requirements["ignore_index"]}
+    if task == "multiclass":
+        options["num_classes"] = requirements["num_classes"]
+    elif task == "multilabel":
+        options["num_labels"] = requirements["num_labels"]
+    return partial(_CLASSIFICATION[task][0], **options)
+
+
+def _metric_observations(preprocess: Preprocess) -> tuple[Preprocess, str | None, bool | None]:
+    """Separate observation alignment from normalization for built-in classifiers."""
+    func = preprocess.func if isinstance(preprocess, partial) else preprocess
+    options = dict(preprocess.keywords) if isinstance(preprocess, partial) else {}
+    from_logits = options.pop("from_logits", None)
+    for task, (normalize, observations) in _CLASSIFICATION.items():
+        if func is normalize:
+            return partial(observations, **options), task, from_logits
+    return preprocess, None, None

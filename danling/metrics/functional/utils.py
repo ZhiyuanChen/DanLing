@@ -36,6 +36,7 @@ class MetricFunc:
     name: str = ""
     preds_targets: bool = False
     confmat: bool = False
+    requires_scores: bool = False
     task: str | None = None
     num_classes: int | None = None
     num_labels: int | None = None

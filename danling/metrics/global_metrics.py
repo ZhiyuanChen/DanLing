@@ -20,8 +20,10 @@
 # pylint: disable=redefined-builtin
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import reduce
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -32,9 +34,19 @@ from danling.tensors import NestedTensor
 from danling.utils import get_world_size
 
 from .functional.utils import MetricFunc
-from .preprocess import Preprocess, base_preprocess
+from .preprocess import (
+    Preprocess,
+    _has_logits,
+    _metric_observations,
+    _metric_preprocess,
+    _probabilities,
+    base_preprocess,
+)
 from .state import MetricState
 from .utils import RoundDict, infer_device, iter_metric_funcs, merge_metric_entries
+
+# Ranks run the same PyTorch build, so they index dtypes in the same order.
+_DTYPES = tuple(dict.fromkeys(value for value in vars(torch).values() if isinstance(value, torch.dtype)))
 
 
 class MetricRequirementError(RuntimeError):
@@ -49,6 +61,10 @@ class _ArtifactState:
     pending_targets: list[Tensor] = field(default_factory=list)
     confmat: Tensor | None = None
     last_confmat: Tensor | None = None
+    logits_confmat: Tensor | None = None
+    last_logits_confmat: Tensor | None = None
+    has_logits: bool = False
+    last_has_logits: bool = False
     last_preds: Tensor = field(default_factory=lambda: torch.empty(0))
     last_targets: Tensor = field(default_factory=lambda: torch.empty(0))
     preds_template: Tensor | None = None
@@ -60,6 +76,7 @@ class _SyncState:
     pred_chunks: list[Tensor] | None = None
     target_chunks: list[Tensor] | None = None
     preds: Tensor | None = None
+    scores: Tensor | None = None
     targets: Tensor | None = None
     confmat: Tensor | None = None
     count: int | None = None
@@ -99,7 +116,10 @@ class GlobalMetrics:
         metric_map = merge_metric_entries(positional, named)
         self.metrics = metric_map
         self.requirements = MetricState.collect_requirements(tuple(self.metrics.values()), require_nonempty=True)
-        self.preprocess = preprocess
+        self.preprocess = _metric_preprocess(preprocess, self.requirements)
+        self._observations, self._task, self._from_logits = _metric_observations(self.preprocess)
+        # Multiclass confusion matrices only use argmax, independent of score scale.
+        self._threshold_auto = self._from_logits is None and self._task in ("binary", "multilabel")
         self.distributed = distributed
         self.device = torch.device(device) if device is not None else None
 
@@ -121,7 +141,7 @@ class GlobalMetrics:
     # Lifecycle
     def update(self, input: Tensor | NestedTensor | Sequence, target: Tensor | NestedTensor | Sequence) -> None:
         artifacts = self._artifacts
-        input, target = self.preprocess(input, target)
+        input, target = self._observations(input, target)
         if isinstance(input, NestedTensor):
             input = input.values()
         if isinstance(target, NestedTensor):
@@ -131,6 +151,41 @@ class GlobalMetrics:
             input = input.reshape(1)
         if target.ndim == 0:
             target = target.reshape(1)
+        MetricState.validate_scores(input, target, self.requirements)
+        if self.requirements["preds_targets"]:
+            for tensor, template in ((input, artifacts.preds_template), (target, artifacts.targets_template)):
+                if template is not None and tensor.shape[1:] != template.shape[1:]:
+                    raise ValueError("Expected consistent observation shapes across updates")
+        has_logits = self._task is not None and _has_logits(input, self._task, self._from_logits)
+        if self.requirements["confmat"]:
+            # Use the original class order even if softmax rounds distinct scores to a tie.
+            scores = input
+            if self._task in ("binary", "multilabel") and has_logits:
+                scores = _probabilities(input, self._task, True)
+            batch_confmat = MetricState.compute_confmat(scores, target, self.requirements)
+            if batch_confmat is None:
+                raise MetricRequirementError("Confusion matrix requested but required tensors are not available.")
+            if self._threshold_auto and self._task is not None:
+                # A later batch or remote rank may disambiguate earlier scores.
+                # Two small matrices keep confusion-only metrics constant-space.
+                logits_confmat = (
+                    batch_confmat
+                    if has_logits
+                    else MetricState.compute_confmat(_probabilities(input, self._task, True), target, self.requirements)
+                )
+                assert logits_confmat is not None
+                artifacts.last_logits_confmat = logits_confmat
+                if artifacts.logits_confmat is not None:
+                    logits_confmat = artifacts.logits_confmat + logits_confmat
+                artifacts.logits_confmat = logits_confmat
+            artifacts.last_confmat = batch_confmat
+            if self._threshold_auto and (artifacts.has_logits or has_logits):
+                artifacts.confmat = artifacts.logits_confmat
+            else:
+                artifacts.confmat = batch_confmat if artifacts.confmat is None else artifacts.confmat + batch_confmat
+
+        artifacts.last_has_logits = has_logits
+        artifacts.has_logits |= has_logits
         artifacts.last_preds = self._detach_to_device(input)
         artifacts.last_targets = self._detach_to_device(target)
         self._local_n = self._infer_batch_count(target)
@@ -145,12 +200,6 @@ class GlobalMetrics:
             artifacts.pending_targets.append(stored_target)
             artifacts.preds_template = self._empty_artifact(stored_input)
             artifacts.targets_template = self._empty_artifact(stored_target)
-        if self.requirements["confmat"]:
-            batch_confmat = MetricState.compute_confmat(input, target, self.requirements)
-            if batch_confmat is None:
-                raise MetricRequirementError("Confusion matrix requested but required tensors are not available.")
-            artifacts.last_confmat = batch_confmat
-            artifacts.confmat = batch_confmat if artifacts.confmat is None else artifacts.confmat + batch_confmat
 
         self._artifact_version += 1
         self._cache.clear()
@@ -161,10 +210,11 @@ class GlobalMetrics:
         sync = self._sync
         world_size = get_world_size() if self.distributed else 1
         needs_sync = not sync.synced or sync.world_size != world_size
+        has_logits = artifacts.has_logits
         if self.distributed and world_size > 1:
-            dirty = torch.tensor(int(needs_sync), device=self._sync_device())
+            dirty = torch.tensor([int(needs_sync), int(has_logits)], device=self._sync_device())
             dist.all_reduce(dirty, op=dist.ReduceOp.MAX)
-            needs_sync = bool(dirty.item())
+            needs_sync, has_logits = map(bool, dirty.tolist())
         if not needs_sync:
             return
 
@@ -172,7 +222,7 @@ class GlobalMetrics:
         synced_target_chunks = sync.target_chunks
         synced_preds = sync.preds if sync.preds is not None else self._local_preds()
         synced_targets = sync.targets if sync.targets is not None else self._local_targets()
-        synced_confmat = artifacts.confmat
+        synced_confmat = artifacts.logits_confmat if self._threshold_auto and has_logits else artifacts.confmat
 
         if self.distributed:
             if world_size > 1:
@@ -199,7 +249,7 @@ class GlobalMetrics:
                     synced_targets = self._concat_tensor_chunks(synced_target_chunks)
 
                 if self.requirements["confmat"]:
-                    local_confmat = artifacts.confmat if artifacts.confmat is not None else self._empty_confmat()
+                    local_confmat = synced_confmat if synced_confmat is not None else self._empty_confmat()
                     synced_confmat, synced_count = self._all_reduce_confmat_count(local_confmat, self._local_count)
                     if synced_count == 0:
                         synced_confmat = None
@@ -221,6 +271,9 @@ class GlobalMetrics:
             synced_count = self._local_count
         sync.pred_chunks = synced_pred_chunks if self.requirements["preds_targets"] else None
         sync.target_chunks = synced_target_chunks if self.requirements["preds_targets"] else None
+        sync.scores = synced_preds if self.requirements["preds_targets"] else None
+        if self._task and has_logits:
+            synced_preds = _probabilities(synced_preds, self._task, True)
         sync.preds = synced_preds if self.requirements["preds_targets"] else None
         sync.targets = synced_targets if self.requirements["preds_targets"] else None
         sync.confmat = synced_confmat if self.requirements["confmat"] else None
@@ -290,7 +343,10 @@ class GlobalMetrics:
     def preds(self) -> Tensor:
         if self._should_expose_synced_state() and self._sync.preds is not None:
             return self._sync.preds
-        return self._local_preds()
+        preds = self._local_preds()
+        if self._task and self._artifacts.has_logits:
+            return _probabilities(preds, self._task, True)
+        return preds
 
     @property
     def targets(self) -> Tensor:
@@ -329,16 +385,23 @@ class GlobalMetrics:
     # State builders
     def _last_state(self) -> MetricState:
         artifacts = self._artifacts
-        return MetricState(preds=artifacts.last_preds, targets=artifacts.last_targets, confmat=artifacts.last_confmat)
+        preds = artifacts.last_preds
+        if self._task and artifacts.last_has_logits:
+            preds = _probabilities(preds, self._task, True)
+        return MetricState(preds, artifacts.last_targets, artifacts.last_confmat, scores=artifacts.last_preds)
 
     def _local_average_state(self) -> MetricState:
-        return MetricState(preds=self._local_preds(), targets=self._local_targets(), confmat=self._artifacts.confmat)
+        scores = self._local_preds()
+        preds = scores
+        if self._task and self._artifacts.has_logits:
+            preds = _probabilities(scores, self._task, True)
+        return MetricState(preds, self._local_targets(), self._artifacts.confmat, scores=scores)
 
     def _average_state(self) -> MetricState:
         preds = self._sync.preds if self._sync.preds is not None else self._local_preds()
         targets = self._sync.targets if self._sync.targets is not None else self._local_targets()
         confmat = self._sync.confmat if self._sync.confmat is not None else self._artifacts.confmat
-        return MetricState(preds=preds, targets=targets, confmat=confmat)
+        return MetricState(preds, targets, confmat, scores=self._sync.scores)
 
     def _batch_state(self, world_size: int) -> tuple[MetricState, int]:
         artifacts = self._artifacts
@@ -354,8 +417,17 @@ class GlobalMetrics:
             synced_targets = self._gather_tensor(local_target_tensor, world_size)
             synced_count = self._infer_batch_count(synced_targets)
 
+        scores = synced_preds
+        if self._task and (self.requirements["preds_targets"] or self._threshold_auto):
+            has_logits = torch.tensor(int(artifacts.last_has_logits), device=self._sync_device())
+            dist.all_reduce(has_logits, op=dist.ReduceOp.MAX)
+            if has_logits.item():
+                synced_preds = _probabilities(synced_preds, self._task, True)
+                if self._threshold_auto:
+                    synced_confmat = artifacts.last_logits_confmat
+
         if self.requirements["confmat"]:
-            local_confmat = artifacts.last_confmat if artifacts.last_confmat is not None else self._empty_confmat()
+            local_confmat = synced_confmat if synced_confmat is not None else self._empty_confmat()
             synced_confmat, confmat_count = self._all_reduce_confmat_count(local_confmat, self._local_n)
             if confmat_count == 0:
                 synced_confmat = None
@@ -365,7 +437,7 @@ class GlobalMetrics:
         if synced_count is None:
             synced_count = self._all_reduce_count(self._local_n)
 
-        return MetricState(preds=synced_preds, targets=synced_targets, confmat=synced_confmat), synced_count
+        return MetricState(synced_preds, synced_targets, synced_confmat, scores=scores), synced_count
 
     def _run_metric(self, name: str, func: MetricFunc, state: MetricState, cache: bool) -> Tensor | float:
         if cache:
@@ -458,50 +530,36 @@ class GlobalMetrics:
 
     def _gather_tensor_chunks(self, tensor: Tensor | None, world_size: int) -> list[Tensor]:
         device = self._sync_device()
-        if tensor is not None:
-            tensor = self._tensor_on_sync_device(tensor, device=device)
-        local_size = torch.tensor([tensor.shape[0] if tensor is not None else -1], dtype=torch.int64, device=device)
-        size_list = [torch.zeros_like(local_size) for _ in range(world_size)]
-        dist.all_gather(size_list, local_size)
-        sizes = torch.cat(size_list)
-
-        if (sizes < 0).any():
-            tensor = self._gather_tensor_with_metadata(tensor, world_size)
-            sizes = sizes.clamp_min(0)
-
-        if tensor is None:
+        # Collectives transfer bytes. All ranks must agree on the element type
+        # and observation shape before exchanging even non-empty tensors.
+        # Integer headers avoid pickling this metadata on every sync.
+        header = [-1, 0] if tensor is None else [_DTYPES.index(tensor.dtype), tensor.ndim]
+        headers = self._all_gather_ints(header, world_size)
+        present = [rank for rank, (code, _) in enumerate(headers) if code >= 0]
+        if not present:
             return [torch.empty(0, device=device) for _ in range(world_size)]
+        ndim = max(ndim for _, ndim in headers)
+        local_shape = [0] * ndim if tensor is None else [*tensor.shape, *[0] * (ndim - tensor.ndim)]
+        shapes = self._all_gather_ints(local_shape, world_size)
+        shape = shapes[present[0]]
+        if any(headers[rank][1] != ndim or shapes[rank][1:] != shape[1:] for rank in present):
+            raise ValueError("Expected consistent observation shapes across ranks")
+        dtype = reduce(torch.promote_types, (_DTYPES[headers[rank][0]] for rank in present))
+        sizes = [shapes[rank][0] if rank in present else 0 for rank in range(world_size)]
+        max_size = max(sizes)
 
-        return self._gather_tensor_chunks_data(tensor, sizes, world_size)
-
-    def _gather_tensor_chunks_data(self, tensor: Tensor, sizes: Tensor, world_size: int) -> list[Tensor]:
-        max_size = int(sizes.max().item())
-
-        padded_tensor = torch.empty((max_size, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device)
-        padded_tensor.zero_()
-        if tensor.shape[0] > 0:
+        padded_tensor = torch.zeros((max_size, *shape[1:]), dtype=dtype, device=device)
+        if tensor is not None and tensor.shape[0] > 0:
             padded_tensor[: tensor.shape[0]] = tensor
         gathered_tensors = [torch.empty_like(padded_tensor) for _ in range(world_size)]
         dist.all_gather(gathered_tensors, padded_tensor)
-        empty = torch.empty((0, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device)
-        return [gathered_tensors[i][: sizes[i]] if sizes[i] > 0 else empty.clone() for i in range(world_size)]
+        return [chunk[:size] for chunk, size in zip(gathered_tensors, sizes)]
 
-    def _gather_tensor_with_metadata(self, tensor: Tensor | None, world_size: int) -> Tensor | None:
-        metadata = None if tensor is None else (tuple(tensor.shape[1:]), str(tensor.dtype))
-        metadata_list: list[tuple[tuple[int, ...], str] | None] = [None for _ in range(world_size)]
-        dist.all_gather_object(metadata_list, metadata)
-        reference = next((item for item in metadata_list if item is not None), None)
-        if reference is None:
-            return tensor
-        if tensor is not None:
-            return tensor
-
-        reference_shape, reference_dtype = reference
-        return torch.empty(
-            (0, *reference_shape),
-            dtype=getattr(torch, reference_dtype.removeprefix("torch.")),
-            device=self._sync_device(),
-        )
+    def _all_gather_ints(self, values: list[int], world_size: int) -> list[list[int]]:
+        local = torch.tensor(values, dtype=torch.int64, device=self._sync_device())
+        gathered = [torch.empty_like(local) for _ in range(world_size)]
+        dist.all_gather(gathered, local)
+        return torch.stack(gathered).tolist()
 
     def _all_reduce_confmat_count(self, tensor: Tensor, count: int) -> tuple[Tensor, int]:
         tensor = self._tensor_on_sync_device(tensor)

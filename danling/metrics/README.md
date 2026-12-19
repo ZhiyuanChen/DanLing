@@ -17,6 +17,9 @@ The design is exact-by-default while keeping a lighter streaming path available 
   - Computes values from shared [`MetricState`][danling.metrics.MetricState].
   - `bat` synchronizes the current-step exact state: reduced current-step confusion matrices when sufficient, gathered current-step `preds/targets` otherwise.
   - Performs distributed synchronization lazily in `average()`.
+  - Binary metrics infer the score scale across each reduction. If any valid score
+    falls outside `[0, 1]`, all scores in that reduction are treated as logits.
+    For logits that may stay entirely in range, apply `sigmoid()` before updating.
   - In distributed exact mode, descriptors that require `preds/targets` gather full artifacts on `average()`, so this path is best reserved for eval/reporting rather than hot training-loop logging.
 - [`StreamMetrics`][danling.metrics.StreamMetrics]
   - Computes streaming scores online and tracks running averages.
@@ -45,6 +48,36 @@ metrics.update(torch.randn(32), torch.randint(2, (32,)))
 print(metrics.val)  # last update
 print(metrics.avg)  # exact average over all accumulated state
 ```
+
+For classification, the factories accept `from_logits=True` for logits
+and `False` for probabilities. The default `None` uses the range of the
+valid scores in each reduction. Specify the scale when all logits can fall
+inside [0, 1]. The global mode decides after combining observations across
+batches and ranks. Streaming mode decides per update.
+
+For multiclass scores, `class_dim` addresses the original logical axes.
+With `[C, B, T]` scores and `[B, T]` labels, use
+`multiclass_metrics(C, class_dim=0)`. A matching final axis is preferred
+when several axes could be classes. Nested scores and labels can place the
+batch on different axes as long as the individual observations match.
+Confusion-matrix metrics also accept integer class predictions directly.
+After filtering ignored targets, class indices must lie in `[0, num_classes)`.
+An update containing only class indices is rejected before accumulation if
+any metric requires scores, such as top-k accuracy, AUROC or average precision.
+Multiclass argmax and top-k use the original scores to preserve their order
+when a softmax would round two values to a tie. Probability-based metrics
+continue to use normalized predictions.
+
+Exact binary and multilabel AUROC and average precision retain the order of
+the original logits even when sigmoid rounds them to the same probability.
+These ranking metrics omit entirely ignored labels from macro and weighted
+averages and report NaN for them in per-label results. When exact metrics store
+predictions, use consistent observation shapes across updates and ranks.
+Scalar class indices and vectors of class scores have different shapes.
+
+Regression metrics use at least float32 precision in the factory. With fewer
+than two valid samples, Pearson, Spearman and R² are undefined and return NaN.
+Error metrics still report the error for a single valid sample.
 
 ### Streaming Metrics
 
