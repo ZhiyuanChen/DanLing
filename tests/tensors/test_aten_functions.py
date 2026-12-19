@@ -2493,6 +2493,196 @@ class TestReductionOps:
         assert_close(gradient, expected_gradient)
         assert_close(second, expected_second)
 
+    @pytest.mark.parametrize("operation", [torch.var, torch.var_mean, torch.std, torch.std_mean])
+    def test_scaled_statistics_gradients(self, device, operation):
+        parts = [
+            torch.tensor(data, device=device, dtype=torch.float16, requires_grad=True)
+            for data in ([1, 1.5, 2], [1, 2, 3, 4])
+        ]
+        output = operation(NT(parts), dim=1)
+        expected = [operation(part, dim=0) for part in parts]
+        if operation in (torch.var_mean, torch.std_mean):
+            output = output[0]
+            expected = [pair[0] for pair in expected]
+        reference = torch.stack(expected)
+        upstream = torch.full_like(reference, 32768)
+        assert_close(output, reference)
+        gradients = torch.autograd.grad(output, parts, upstream)
+        torch.testing.assert_close(gradients, torch.autograd.grad(reference, parts, upstream))
+
+    @pytest.mark.parametrize("operation", [torch.var_mean, torch.std_mean])
+    @pytest.mark.parametrize("value", [torch.nan, torch.inf])
+    def test_nonfinite_singletons(self, device, value, operation):
+        parts = [torch.tensor(row, device=device) for row in ([value], [1.0, 2.0])]
+        source = NT(parts)
+        actual = operation(source, dim=1, correction=0)
+        pairs = [operation(part, dim=0, correction=0) for part in parts]
+        for output, expected in zip(actual, zip(*pairs)):
+            torch.testing.assert_close(output, torch.stack(expected), equal_nan=True)
+        expected_std = torch.stack([part.std(correction=0) for part in parts])
+        torch.testing.assert_close(torch.std(source, dim=1, correction=0), expected_std, equal_nan=True)
+
+    def test_nonfinite_variance_gradient(self, device):
+        rows = ([torch.inf, 1.0], [2.0, -torch.inf, 3.0])
+        parts = [torch.tensor(row, device=device, requires_grad=True) for row in rows]
+        variance, mean = torch.var_mean(NT(parts), dim=1, correction=0)
+        reference = torch.stack([part.var(correction=0) for part in parts])
+        torch.testing.assert_close(variance, reference, equal_nan=True)
+        torch.testing.assert_close(mean, torch.stack([part.mean() for part in parts]))
+        actual = torch.autograd.grad(variance.sum(), parts)
+        torch.testing.assert_close(actual, torch.autograd.grad(reference.sum(), parts), equal_nan=True)
+
+    @pytest.mark.parametrize("operation", [torch.std, torch.var])
+    @pytest.mark.parametrize("data,correction", [([1.5e19, -1.5e19], 0), ([1.0, 2.0], 1.99999999)])
+    def test_statistics_range(self, device, operation, data, correction):
+        values = torch.tensor(data, device=device, requires_grad=True)
+        output = operation(NT(values), dim=1, correction=correction).sum()
+        reference = operation(values.double(), dim=0, correction=correction).float()
+        assert_close(output, reference)
+        assert_close(torch.autograd.grad(output, values)[0], torch.autograd.grad(reference, values)[0])
+
+    @pytest.mark.parametrize("operation", [torch.var_mean, torch.std_mean])
+    def test_moment_cancellation(self, device, operation):
+        parts = [torch.tensor([1.0, 2**23, -(2**23)], device=device), torch.zeros(65536, device=device)]
+        parts[1][-1] = 1.1
+        for part in parts:
+            part.requires_grad_()
+        statistic, mean = operation(NT(parts), dim=1, correction=0)
+        reference = [operation(part.double(), dim=0, correction=0) for part in parts]
+        expected, expected_mean = (torch.stack(items).float() for items in zip(*reference))
+        assert_close(statistic, expected)
+        assert_close(mean, expected_mean)
+        torch.testing.assert_close(
+            torch.autograd.grad(statistic.sum(), parts), torch.autograd.grad(expected.sum(), parts)
+        )
+
+    @pytest.mark.parametrize("magnitude", [3.3e38, 1e-40])
+    def test_std_gradient_range(self, device, magnitude):
+        values = torch.tensor([magnitude, -magnitude, -magnitude], device=device, requires_grad=True)
+        output = NT([values, values.new_ones(1)]).std(dim=1, correction=0)[0]
+        expected = values.double().std(correction=0)
+        gradient = torch.autograd.grad(output, values, create_graph=True)[0]
+        assert_close(gradient, torch.autograd.grad(expected, values)[0])
+        assert_close(torch.autograd.grad(gradient.sum(), values)[0], torch.zeros_like(values))
+
+    @pytest.mark.parametrize("operation", [torch.prod, torch.var_mean, torch.std_mean])
+    def test_grouped_transforms(self, device, operation):
+        values = torch.arange(1.0, 6.0, device=device)
+
+        def reduce(values, nested):
+            parts = values.split((2, 3))
+            if nested:
+                return operation(NT(parts), dim=1)
+            pairs = [operation(part, dim=0) for part in parts]
+            if operation is torch.prod:
+                return torch.stack(pairs)
+            return tuple(torch.stack(items) for items in zip(*pairs))
+
+        def transforms(nested):
+            def run(x):
+                return reduce(x, nested)
+
+            return torch.func.jvp(run, (values,), (values,)), torch.vmap(run)(torch.stack([values, values + 1]))
+
+        torch.testing.assert_close(transforms(True), transforms(False))
+
+    @pytest.mark.parametrize(
+        "operation", [torch.amax, torch.amin, torch.logsumexp, torch.nanmean, torch.nansum, torch.linalg.vector_norm]
+    )
+    def test_ragged_transforms(self, device, operation):
+        values = torch.tensor([1.0, 1.0, 0.0, 2.0, 3.0], device=device)
+        if operation in (torch.nanmean, torch.nansum):
+            values[1] = torch.nan
+        if operation is torch.logsumexp:
+            values[:2] = 2**30
+        direction = torch.arange(5.0, device=device)
+
+        def nested(x):
+            output = operation(NT(x.split((2, 3))), dim=1)
+            return output.values() if isinstance(output, NT) else output
+
+        def reference(x):
+            return torch.stack([operation(part, dim=0) for part in x.split((2, 3))])
+
+        torch.testing.assert_close(
+            torch.func.jvp(nested, (values,), (direction,)),
+            torch.func.jvp(reference, (values,), (direction,)),
+        )
+        batch = torch.stack([values, values + 1])
+        torch.testing.assert_close(torch.vmap(nested)(batch), torch.vmap(reference)(batch))
+
+    def test_complex_std_correction(self, device):
+        values = torch.tensor([1 + 0j, 2 + 0j], device=device, requires_grad=True)
+        output = torch.std_mean(NT([values, values.new_ones(1)]), dim=1, correction=2.5)[0][0]
+        reference = torch.std_mean(values, dim=0, correction=2.5)[0]
+        torch.testing.assert_close(output, reference, equal_nan=True)
+        torch.testing.assert_close(
+            torch.autograd.grad(output, values), torch.autograd.grad(reference, values), equal_nan=True
+        )
+
+    def test_norm_zero_coordinate_curvature(self, device):
+        values = torch.tensor([0.0, 2.0], device=device, requires_grad=True)
+        output = torch.linalg.vector_norm(NT([values, values.new_ones(1)]), dim=1).sum()
+        gradient = torch.autograd.grad(output, values, create_graph=True)[0]
+        assert_close(torch.autograd.grad(gradient.sum(), values)[0], values.new_tensor([0.5, 0.0]))
+
+    @pytest.mark.parametrize("operation", [torch.std, torch.var])
+    def test_complex_offset(self, device, operation):
+        values = torch.tensor([1 + 1e25j, 3 + 1e25j], device=device, requires_grad=True)
+        actual = operation(NT([values, values.new_ones(1)]), dim=1, correction=0)[0]
+        reference = operation(values, correction=0)
+        assert_close(actual, reference)
+        assert_close(torch.autograd.grad(actual, values)[0], torch.autograd.grad(reference, values)[0])
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_std_translation(self, device, dtype):
+        values = torch.tensor([0.0, 1 / 4096], dtype=dtype, device=device, requires_grad=True)
+        output = torch.std(NT([values, values.new_tensor([1, 2, 3])]), dim=1)[0]
+        gradient = torch.autograd.grad(output, values, create_graph=True)[0]
+        second = torch.autograd.grad(gradient.sum(), values)[0]
+        assert_close(second, torch.zeros_like(values))
+
+    @pytest.mark.parametrize("a,b,scale", [(251, 261, 1), (251 / 128, 261 / 256, 32768)])
+    def test_product_rounding(self, device, a, b, scale):
+        values = torch.tensor([[513 / 1024, 0], [a, 1], [b, 1]], device=device, dtype=torch.float16, requires_grad=True)
+        output = NT([values, torch.ones_like(values[:1])]).prod(dim=1)[0]
+        reference = values.float().prod(dim=0)
+        assert_close(output, reference.half())
+        gradient = torch.autograd.grad(output.sum() * scale, values)[0]
+        assert_close(gradient, torch.autograd.grad(reference.sum() * scale, values)[0])
+
+    def test_balanced_product(self, device):
+        values = torch.tensor([1e30] * 1024 + [1e-30] * 1024, device=device)
+        negative = values.new_tensor([-2.0, 0.0])
+        output = NT([values, negative, values[:0]]).prod(dim=1)
+        pair = values[0].double() * values[-1].double()
+        expected = torch.stack([pair.pow(1024).float(), negative.prod(), values[:0].prod()])
+        torch.testing.assert_close(output, expected)
+        torch.testing.assert_close(output.signbit(), expected.signbit())
+
+    def test_product_curvature(self, device):
+        values = torch.tensor([[1 / 256, 0], [256, 1]], device=device, dtype=torch.float16, requires_grad=True)
+        output = NT([values, torch.ones_like(values[:1])]).prod(dim=1)[0]
+        gradient = torch.autograd.grad(output.sum(), values, create_graph=True)[0]
+        assert_close(torch.autograd.grad(gradient.sum(), values)[0], torch.ones_like(values))
+
+    @pytest.mark.parametrize("power,weight", [(63, 1.0), (65, 1 / 16)])
+    def test_product_curvature_range(self, device, power, weight):
+        values = torch.tensor([0.0, 2**power, 2**power], device=device, requires_grad=True)
+        output = NT([values, values.new_ones(1)]).prod(dim=1)[0]
+        gradient = torch.autograd.grad(output * weight, values, create_graph=True)[0]
+        assert_close(gradient, values.new_tensor([2**126, 0, 0]))
+        tangent = values.new_tensor([4, 0, 0])
+        assert_close(torch.autograd.grad(gradient, values, tangent)[0], values * (4 * weight))
+
+    @pytest.mark.parametrize("dtype,width", [(torch.float16, 4), (torch.float32, 32)])
+    def test_product_gradient_range(self, device, dtype, width):
+        values = torch.tensor([1 / 16] * width + [16] * width, dtype=dtype, device=device, requires_grad=True)
+        output = torch.prod(NT(values, ragged_dims=(0,)), dim=1)
+        assert_close(output, torch.ones_like(output))
+        gradient = torch.autograd.grad(output.sum(), values)[0]
+        assert_close(gradient, values.reciprocal())
+
     def test_vector_norm_zero_dtype(self):
         values = torch.tensor([0.0, 2.0], dtype=torch.float64, requires_grad=True)
         output = torch.linalg.vector_norm(NT(values), ord=0.5, dim=1)

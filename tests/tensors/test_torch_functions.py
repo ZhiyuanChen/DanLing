@@ -5486,6 +5486,15 @@ class TestReductionOps:
             torch.autograd.grad(actual.sum(), values)[0], torch.autograd.grad(expected.sum(), reference_values)[0]
         )
 
+    @pytest.mark.parametrize("operation", [torch.var, torch.std, torch.var_mean, torch.std_mean])
+    def test_unbiased_overloads(self, device, operation):
+        parts = [torch.arange(n, dtype=torch.float32, device=device) for n in (2, 3)]
+        source = NT(parts)
+        torch.testing.assert_close(operation(source, False), operation(torch.cat(parts), correction=0))
+        expected = operation(source, dim=-1, correction=0, keepdim=True)
+        torch.testing.assert_close(operation(source, -1, False, True), expected)
+        torch.testing.assert_close(operation(source, dim=-1, unbiased=False, keepdim=True), expected)
+
     def test_var_std_var_mean(self, device, float_dtype):
         nt = NestedTensor(
             [

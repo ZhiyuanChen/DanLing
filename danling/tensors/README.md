@@ -112,6 +112,14 @@ tensor, mask = nested.tensor_mask
 first_item = nested[0]  # Returns the first tensor
 ```
 
+### Grouped statistics
+
+For ragged reductions, `var_mean` and `std_mean` use the same arithmetic mean
+for the reported value and for centering gradients. For a mixture of finite
+values and a single infinity, the mean has the sign of that infinity and the
+variance is NaN. Dense PyTorch's paired reductions can instead return a NaN
+mean depending on the device and reduction order.
+
 ### Categorical sampling
 
 Use `danling.distributions.Categorical` for NestedTensor parameters. It extends

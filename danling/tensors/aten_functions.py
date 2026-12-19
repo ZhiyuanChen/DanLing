@@ -73,6 +73,7 @@ from .ops import (
     _maybe_align_dense_to_nested,
     _normalize_dim,
     _physical_to_values_dim,
+    _reduce_none_pair,
     _resolve_dense_for_values,
     _restore_complementary_square_prefix,
     _stack_or_nest,
@@ -453,7 +454,7 @@ def _reduction_batch_dim(source: NestedTensor) -> int:
 
 def _dim_reduction_dispatch(func, source, dims, keepdim, kwargs, *, ragged_fill, keepdim_kw=False, none_dim):
     r"""
-    Shared 4-way dispatch for single-value dim reductions.
+    Shared dispatch for single-value reductions and paired statistics.
 
     Args:
         ragged_fill: Fill value for fallback padded ragged-dim-0 path, or ``None`` for per-element fallback.
@@ -480,7 +481,10 @@ def _dim_reduction_dispatch(func, source, dims, keepdim, kwargs, *, ragged_fill,
             return per_element_fallback(func, (source, dim_arg), kwargs)
         return per_element_fallback(func, (source, dim_arg, kd), kwargs)
 
+    paired = func in (aten.var_mean.correction, aten.std_mean.correction)
     if len(dims) == 0:
+        if paired:
+            return _reduce_none_pair(source, func, keepdim=keepdim, **kwargs)
         return _call(source.values(), none_dim, keepdim)
 
     for dim in dims:
@@ -500,12 +504,16 @@ def _dim_reduction_dispatch(func, source, dims, keepdim, kwargs, *, ragged_fill,
             output = _call(source.values(), values_dims, False)
             remaining = tuple(dim for dim in source._static_dims if dim not in selected)
             logical_order = tuple(remaining.index(dim) for dim in sorted(remaining))
-            if logical_order != tuple(range(len(remaining))):
-                output = output.permute(logical_order)
-            if keepdim:
-                shape = tuple(1 if dim in normalized_dims else source.size(dim) for dim in range(source.dim()))
-                output = output.reshape(shape)
-            return output
+
+            def restore_joint(value):
+                if logical_order != tuple(range(len(remaining))):
+                    value = value.permute(logical_order)
+                if keepdim:
+                    shape = tuple(1 if dim in normalized_dims else source.size(dim) for dim in range(source.dim()))
+                    value = value.reshape(shape)
+                return value
+
+            return tuple(restore_joint(part) for part in output) if paired else restore_joint(output)
 
     if func in (aten.sum.dim_IntList, aten.nansum.default, aten.nanmean.default, aten.logsumexp.default):
         for dim in dims:
@@ -529,30 +537,28 @@ def _dim_reduction_dispatch(func, source, dims, keepdim, kwargs, *, ragged_fill,
                 )
             return output.unsqueeze(batch_dim) if per_element_global and keepdim else output
 
-    if func in (aten.var.correction, aten.std.correction):
-        for dim in dims:
-            if dim < -source.dim() or dim >= source.dim():
-                raise IndexError(
-                    f"Dimension out of range (expected to be in range of [{-source.dim()}, "
-                    f"{source.dim() - 1}], but got {dim})"
-                )
-        normalized_dims = tuple(_normalize_dim(dim, source.dim()) for dim in dims)
-        batch_dim = _reduction_batch_dim(source)
-        if len(normalized_dims) == 1 and normalized_dims[0] == batch_dim:
-            reduced, _ = _packed_stats_reduction(
-                source,
-                range(source._physical_shape.size(1)),
-                False,
-                correction=kwargs.get("correction"),
-                std=func is aten.std.correction,
+    if paired or func in (aten.var.correction, aten.std.correction):
+        per_sample = normalized_dims == (batch_dim,)
+        if per_sample or batch_dim not in normalized_dims:
+            dims_adj = (
+                tuple(range(source._physical_shape.size(1))) if per_sample else _translate_dims(source, normalized_dims)
             )
-            return reduced.unsqueeze(batch_dim) if keepdim else reduced
-        if batch_dim not in normalized_dims:
-            dims_adj = _translate_dims(source, normalized_dims)
-            if any(dim in source._varying_dims for dim in dims_adj):
-                return _packed_stats_reduction(
-                    source, dims_adj, keepdim, correction=kwargs.get("correction"), std=func is aten.std.correction
-                )[0]
+            if per_sample or any(dim in source._varying_dims for dim in dims_adj):
+                statistic, mean = _packed_stats_reduction(
+                    source,
+                    dims_adj,
+                    False if per_sample else keepdim,
+                    correction=kwargs.get("correction"),
+                    std=func in (aten.std.correction, aten.std_mean.correction),
+                )
+                if per_sample and keepdim:
+                    statistic = statistic.unsqueeze(batch_dim)
+                    mean = mean.unsqueeze(batch_dim)
+                return (statistic, mean) if paired else statistic
+            if paired:
+                values_dims = [1 + source._static_dims.index(dim) for dim in dims_adj]
+                pair = _call(source.values(), values_dims, keepdim)
+                return tuple(_reduce_non_ragged_packed_dims(source, part, dims_adj, keepdim) for part in pair)
 
     if func is aten.mean.dim:
         for dim in dims:
@@ -1066,130 +1072,119 @@ def aminmax_reduction(func, args, kwargs):
     )
 
 
-@NestedTensorAtenRegistry.implement(aten.var_mean.correction, compile_safe=True)
-def var_mean_dim_reduction(func, args, kwargs):
-    r"""Handle ``var_mean`` correction reductions via packed fastpaths where valid."""
-    source, dims, keepdim = _extract_dim_keepdim(args, kwargs, None)
-    if len(dims) == 0:
-        out_var, out_mean = func(source.values(), None, keepdim=keepdim, **kwargs)
-        return out_var, out_mean
+def _component_magnitude(values: Tensor) -> Tensor:
+    """Avoid overflow in the norm of a complex number with two large components."""
+    return torch.maximum(values.real.abs(), values.imag.abs()) if values.is_complex() else values.abs()
 
-    for dim in dims:
-        if dim < -source.dim() or dim >= source.dim():
-            raise IndexError(
-                f"Dimension out of range (expected to be in range of [{-source.dim()}, "
-                f"{source.dim() - 1}], but got {dim})"
-            )
-    normalized_dims = tuple(_normalize_dim(dim, source.dim()) for dim in dims)
-    batch_dim = _reduction_batch_dim(source)
-    if len(normalized_dims) == 1 and normalized_dims[0] == batch_dim:
-        out_var, out_mean = _packed_stats_reduction(
-            source, range(source._physical_shape.size(1)), False, correction=kwargs.get("correction")
-        )
-        if keepdim:
-            return out_var.unsqueeze(batch_dim), out_mean.unsqueeze(batch_dim)
-        return out_var, out_mean
-    if batch_dim not in normalized_dims:
-        dims_adj = _translate_dims(source, normalized_dims)
-        if any(dim in source._varying_dims for dim in dims_adj):
-            return _packed_stats_reduction(source, dims_adj, keepdim, correction=kwargs.get("correction"))
 
-    if len(dims) > 1:
-        dims_adj = _translate_dims(source, dims)
-        values_dims = tuple(_physical_to_values_dim(source, dim_i) for dim_i in dims_adj)
-        if all(dim_i is not None for dim_i in values_dims):
-            out_var, out_mean = func(
-                source.values(),
-                list(cast(tuple[int, ...], values_dims)),
-                keepdim=keepdim,
-                **kwargs,
-            )
-            return (
-                _reduce_non_ragged_packed_dims(source, out_var, dims_adj, keepdim),
-                _reduce_non_ragged_packed_dims(source, out_mean, dims_adj, keepdim),
-            )
-        kwargs["keepdim"] = keepdim
-        return per_element_fallback(func, (source, list(dims_adj)), kwargs)
+def _binary_scale(magnitude: Tensor) -> tuple[Tensor, Tensor]:
+    """Choose an exact, normal power of two even for subnormal inputs."""
+    minimum = int(math.log2(torch.finfo(magnitude.dtype).tiny))
+    exponent = (torch.frexp(magnitude).exponent - 1).clamp_min(minimum)
+    exponent = torch.where(magnitude == 0, 0, exponent)
+    return torch.ldexp(torch.ones_like(magnitude), exponent), exponent
 
-    dim = _normalize_dim(dims[0], source.dim())
-    batch_dim = _get_batch_dim(source)
-    if dim == batch_dim:
-        vars_, means = [], []
-        for tensor in source._storage:
-            var_value, mean_value = func(tensor, None, keepdim=False, **kwargs)
-            vars_.append(var_value)
-            means.append(mean_value)
-        out_var = torch.stack(vars_)
-        out_mean = torch.stack(means)
-        if keepdim:
-            out_var = out_var.unsqueeze(batch_dim)
-            out_mean = out_mean.unsqueeze(batch_dim)
-        return out_var, out_mean
 
-    dim_adj = _translate_dim(source, dim)
-    values_dim = _physical_to_values_dim(source, dim_adj)
-    if values_dim is None:
-        kwargs["keepdim"] = keepdim
-        return per_element_fallback(func, (source, [dim_adj]), kwargs)
+def _wide_reduction_values(values):
+    if values.device.type == "mps":
+        return _numeric_reduction_values(values, values.dtype, mean=False)
+    return values.to(torch.complex128 if values.is_complex() else torch.float64)
 
-    out_var, out_mean = func(source.values(), [values_dim], keepdim=keepdim, **kwargs)
-    return (
-        _reduce_non_ragged_packed(source, out_var, dim_adj, keepdim),
-        _reduce_non_ragged_packed(source, out_mean, dim_adj, keepdim),
+
+def _moment_counts(values, groups, output_size):
+    counts = groups.new_zeros((output_size,)).index_add(0, groups, torch.ones_like(groups))
+    return counts.to(values.real.dtype).reshape(output_size, *([1] * (values.ndim - 1)))
+
+
+def _moment_derivative(values, groups, statistic, mean, degrees, std):
+    """Derivative of each group's statistic with respect to its members."""
+    center = mean.index_select(0, groups)
+    # Even the difference of two finite doubles can exceed the dtype range.
+    half = (_component_magnitude(values) > torch.finfo(values.real.dtype).max / 2) | (
+        _component_magnitude(center) > torch.finfo(values.real.dtype).max / 2
     )
+    centered = torch.where(half, values * 0.5 - center * 0.5, values - center)
+    if std:
+        safe = torch.where(statistic == 0, 1, statistic)
+        centered = centered / safe.index_select(0, groups)
+        factor = torch.where(statistic == 0, 0, degrees.reciprocal())
+    else:
+        factor = 2 / degrees
+    derivative = centered * factor.index_select(0, groups)
+    return torch.where(half, derivative * 2, derivative)
 
 
 class _GroupedStats(torch.autograd.Function):
     r"""Compute joint centered moments and preserve native degenerate statistics gradients."""
 
+    generate_vmap_rule = True
+
     @staticmethod
-    def forward(values: Tensor, groups: Tensor, output_size: int, correction, std: bool, variance_dtype, mean_dtype):
-        counts = groups.new_zeros((output_size,)).index_add(0, groups, torch.ones_like(groups))
-        count_shape = (output_size, *([1] * (values.dim() - 1)))
-        indices = torch.arange(values.shape[0], device=values.device)
-        first = groups.new_full((output_size,), values.shape[0]).scatter_reduce(
-            0, groups, indices, "amin", include_self=True
-        )
-        anchors = torch.cat((values, values.new_zeros((1, *values.shape[1:])))).index_select(0, first)
-        shifted = values - anchors.index_select(0, groups)
-        first_row = indices == first.index_select(0, groups)
-        shifted = torch.where(first_row.reshape(-1, *([1] * (values.dim() - 1))), 0, shifted)
-        sums = values.new_zeros((output_size, *values.shape[1:])).index_add(0, groups, shifted)
-        mean_shift = sums / counts.reshape(count_shape)
-        mean = anchors + mean_shift
-        centered = shifted - mean_shift.index_select(0, groups)
-        squares = centered.real.square() + centered.imag.square() if values.is_complex() else centered.square()
-        numerator = squares.new_zeros((output_size, *squares.shape[1:])).index_add(0, groups, squares)
-        degrees = counts.to(numerator.dtype) - correction
-        denominator = torch.where(degrees > 0, degrees, 0).reshape(count_shape)
-        variance = numerator / denominator
-        statistic = variance.sqrt() if std else variance
-        return statistic.to(variance_dtype), mean.to(mean_dtype)
+    def forward(values: Tensor, groups: Tensor, output_size: int, correction, std: bool, scale_input: bool):
+        complex_input = values.is_complex()
+        if complex_input:
+            values = torch.view_as_real(values.resolve_conj())
+        counts = _moment_counts(values, groups, output_size)
+        if scale_input:
+            # Scale real and imaginary components independently. An arbitrarily
+            # large constant in one must not erase variation in the other.
+            lower = _GroupedExtrema.forward(values, groups, output_size, False)
+            upper = _GroupedExtrema.forward(values, groups, output_size, True)
+            scale, _ = _binary_scale(torch.maximum(lower.abs(), upper.abs()).nan_to_num())
+            origin = lower.clamp_min(0) + upper.clamp_max(0)
+            origin = torch.where(torch.isfinite(origin), origin / scale, 0)
+            values = values / scale.index_select(0, groups) - origin.index_select(0, groups)
+        else:
+            # Double covers the squared range of every finite float. Summing
+            # directly avoids cancellation against an arbitrary group member.
+            origin, scale = 0, 1
+        zeros = values.new_zeros((output_size, *values.shape[1:]))
+        center = zeros.index_add(0, groups, values) / counts
+        mean = (origin + center) * scale
+        squares = (values - center.index_select(0, groups)).square()
+        variance = zeros.index_add(0, groups, squares) / (counts - float(correction)).clamp_min(0)
+        statistic = variance.sqrt() * scale if std else (variance * scale) * scale
+        if complex_input:
+            mean = torch.view_as_complex(mean)
+            if std:
+                # hypot(inf, nan) is inf, but a component with undefined
+                # variance makes the complex standard deviation undefined.
+                norm = torch.hypot(statistic[..., 0], statistic[..., 1])
+                statistic = torch.where(statistic.isnan().any(-1), torch.nan, norm)
+            else:
+                statistic = statistic.sum(-1)
+        # Keep both outputs in the accumulation dtype for double backward.
+        # In particular the mean VJP must cancel the direct centered term.
+        return statistic, mean
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        values, groups, _, correction, std, _, _ = inputs
+        values, groups, _, correction, std, _ = inputs
         statistic, mean = output
         ctx.set_materialize_grads(False)
         ctx.correction, ctx.std = correction, std
         ctx.save_for_backward(values, groups, statistic, mean)
+        ctx.save_for_forward(values, groups, statistic, mean)
 
     @staticmethod
     def backward(ctx, grad_statistic, grad_mean):
         values, groups, statistic, mean = ctx.saved_tensors
-        counts = groups.new_zeros((mean.shape[0],)).index_add(0, groups, torch.ones_like(groups))
-        count_shape = (mean.shape[0], *([1] * (values.dim() - 1)))
+        counts = _moment_counts(values, groups, mean.shape[0])
         gradient = torch.zeros_like(values)
         if grad_statistic is not None:
-            if ctx.std:
-                safe_statistic = torch.where(statistic == 0, 1, statistic)
-                grad_statistic = torch.where(statistic == 0, 0, grad_statistic / (2 * safe_statistic))
-            degrees = (counts.to(values.real.dtype) - ctx.correction).reshape(count_shape)
-            centered = values - mean.index_select(0, groups)
-            gradient = (2 * grad_statistic / degrees).index_select(0, groups) * centered
+            slope = _moment_derivative(values, groups, statistic, mean, counts - float(ctx.correction), ctx.std)
+            gradient = slope * grad_statistic.index_select(0, groups)
         if grad_mean is not None:
-            gradient = gradient + (grad_mean / counts.reshape(count_shape)).index_select(0, groups)
-        return gradient, None, None, None, None, None, None
+            gradient = gradient + (grad_mean / counts).index_select(0, groups)
+        return gradient, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *unused):
+        values, groups, statistic, mean = ctx.saved_tensors
+        counts = _moment_counts(values, groups, mean.shape[0])
+        slope = _moment_derivative(values, groups, statistic, mean, counts - float(ctx.correction), ctx.std)
+        derivative = torch.zeros_like(statistic).index_add(0, groups, (slope.conj() * tangent).real)
+        return derivative, torch.zeros_like(mean).index_add(0, groups, tangent) / counts
 
 
 def _packed_stats_reduction(source, dims_adj, keepdim, *, correction=None, std=False):
@@ -1208,14 +1203,16 @@ def _packed_stats_reduction(source, dims_adj, keepdim, *, correction=None, std=F
     reduction_size = math.prod(ordered.shape[1 : 1 + len(selected_static)])
     contributions = ordered.reshape(ordered.shape[0] * reduction_size, *ordered.shape[1 + len(selected_static) :])
     groups = groups[:, None].expand(-1, reduction_size).reshape(-1)
+    # Widen before the autograd boundary so the direct and mean terms of
+    # double backward can cancel before rounding to the input dtype.
+    wide = _wide_reduction_values(contributions)
     statistic, mean = _GroupedStats.apply(
-        contributions,
+        wide,
         groups,
         output_size,
         1 if correction is None else correction,
         std,
-        sample.real.dtype,
-        sample.dtype,
+        wide.dtype == contributions.dtype,
     )
     return (
         _wrap_packed_reduction(source, statistic.to(sample.real.dtype), dims_adj, keepdim, remaining_ragged, offsets),
@@ -4575,6 +4572,8 @@ def _resolve_vector_norm_ord(ord_value) -> float | None:
 class _GroupedVectorNorm(torch.autograd.Function):
     r"""Reduce positive finite vector norms with the native zero-gradient convention."""
 
+    generate_vmap_rule = True
+
     @staticmethod
     def forward(values, groups, output_size, order):
         carrier = _numeric_reduction_values(values, values.dtype, mean=False)
@@ -4588,22 +4587,35 @@ class _GroupedVectorNorm(torch.autograd.Function):
         values, groups, _, order = inputs
         ctx.order = order
         ctx.save_for_backward(values, groups, output)
+        ctx.save_for_forward(values, groups, output)
+
+    @staticmethod
+    def _derivative(values, norms, order):
+        if order == 2:
+            # A zero coordinate in a nonzero vector still has curvature 1 / norm.
+            return torch.where(norms == 0, 0, values / torch.where(norms == 0, 1, norms))
+        zero = (values == 0) | (norms == 0)
+        magnitudes = torch.where(zero, 1, values.abs())
+        safe_norms = torch.where(zero, 1, norms)
+        derivative = values.sign() * magnitudes.pow(order - 1) / safe_norms.pow(order - 1)
+        return torch.where(zero, 0, derivative)
 
     @staticmethod
     def backward(ctx, grad_output):
         if ctx.order == 0:
             return None, None, None, None
         values, groups, output = ctx.saved_tensors
-        norms = output.index_select(0, groups)
-        zero = (values == 0) | (norms == 0)
-        magnitudes = torch.where(zero, 1, values.abs())
-        safe_norms = torch.where(zero, 1, norms)
-        if ctx.order == 2:
-            derivative = values / safe_norms
-        else:
-            derivative = values.sign() * magnitudes.pow(ctx.order - 1) / safe_norms.pow(ctx.order - 1)
-        derivative = torch.where(zero, 0, derivative)
+        derivative = _GroupedVectorNorm._derivative(values, output.index_select(0, groups), ctx.order)
         return grad_output.index_select(0, groups) * derivative, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *unused):
+        values, groups, output = ctx.saved_tensors
+        if ctx.order == 0:
+            return torch.zeros_like(output)
+        derivative = _GroupedVectorNorm._derivative(values, output.index_select(0, groups), ctx.order)
+        result = torch.zeros_like(output).index_add(0, groups, tangent * derivative)
+        return torch.where(output == 0, 0, result) if ctx.order == 2 else result
 
 
 def _segment_vector_norm_ragged_dim(
@@ -4777,6 +4789,8 @@ def _packed_ragged_reduction_groups(
 class _GroupedExtrema(torch.autograd.Function):
     r"""Reduce packed groups with one tie denominator across all selected axes."""
 
+    generate_vmap_rule = True
+
     @staticmethod
     def forward(values: Tensor, groups: Tensor, output_size: int, largest: bool) -> Tensor:
         result_dtype = values.dtype
@@ -4793,6 +4807,7 @@ class _GroupedExtrema(torch.autograd.Function):
     def setup_context(ctx, inputs, output) -> None:
         values, groups, _, _ = inputs
         ctx.save_for_backward(values, groups, output)
+        ctx.save_for_forward(values, groups, output)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
@@ -4805,6 +4820,14 @@ class _GroupedExtrema(torch.autograd.Function):
         # yields NaN gradients for every member of that reduction group.
         gradient = grad_output.index_select(0, groups) / counts.index_select(0, groups)
         return gradient * mask, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *unused):
+        values, groups, output = ctx.saved_tensors
+        mask = values == output.index_select(0, groups)
+        counts = torch.zeros_like(output, dtype=torch.long).index_add(0, groups, mask.long())
+        total = torch.zeros_like(output).index_add(0, groups, torch.where(mask, tangent, 0))
+        return total / counts
 
 
 def _canonical_packed_reduction_dims(source: NestedTensor, dims_adj: Sequence[int]) -> tuple[int, ...]:
@@ -5183,6 +5206,8 @@ def _packed_mean_reduction(
 class _MaskNaNs(torch.autograd.Function):
     r"""Mask NaNs with the native nansum gradient, including an infinite upstream gradient."""
 
+    generate_vmap_rule = True
+
     @staticmethod
     def forward(values: Tensor) -> Tensor:
         return torch.where(values.isnan(), 0, values)
@@ -5190,11 +5215,17 @@ class _MaskNaNs(torch.autograd.Function):
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
         ctx.save_for_backward(inputs[0])
+        ctx.save_for_forward(inputs[0])
 
     @staticmethod
     def backward(ctx, gradient: Tensor):
         (values,) = ctx.saved_tensors
         return gradient * ~values.isnan()
+
+    @staticmethod
+    def jvp(ctx, tangent):
+        (values,) = ctx.saved_tensors
+        return torch.where(values.isnan(), 0, tangent)
 
 
 def _packed_additive_reduction(func, source, dims_adj, keepdim, *, dtype=None):
@@ -5237,29 +5268,45 @@ def _packed_additive_reduction(func, source, dims_adj, keepdim, *, dtype=None):
 class _GroupedLogsumexp(torch.autograd.Function):
     r"""Stable grouped log-sum-exp with the native rounded-output VJP."""
 
+    generate_vmap_rule = True
+
+    @staticmethod
+    def _terms(values, groups, output_size):
+        real = values.real if values.dtype.is_complex else values
+        maximum = _GroupedExtrema.forward(real, groups, output_size, True)
+        shift = torch.where(maximum.abs().isinf(), 0, maximum)
+        terms = (values - shift.index_select(0, groups)).exp()
+        total = terms.new_zeros((output_size, *terms.shape[1:])).index_add(0, groups, terms)
+        return terms, total, shift
+
     @staticmethod
     def forward(values: Tensor, groups: Tensor, output_size: int) -> Tensor:
         result_dtype = aten.logsumexp.default(values[:0], [0], False).dtype
         accumulation = values.to(dtype=result_dtype)
         if result_dtype in (torch.float16, torch.bfloat16):
             accumulation = accumulation.float()
-        real = accumulation.real if accumulation.dtype.is_complex else accumulation
-        maximum = _GroupedExtrema.forward(real, groups, output_size, True)
-        shift = torch.where(maximum.abs().isinf(), 0, maximum)
-        terms = (accumulation - shift.index_select(0, groups)).exp()
-        total = terms.new_zeros((output_size, *terms.shape[1:])).index_add(0, groups, terms)
+        _, total, shift = _GroupedLogsumexp._terms(accumulation, groups, output_size)
         return (total.log() + shift).to(dtype=result_dtype)
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
         values, groups, _ = inputs
         ctx.save_for_backward(values, groups, output)
+        ctx.save_for_forward(values, groups, output)
 
     @staticmethod
     def backward(ctx, gradient: Tensor):
         values, groups, output = ctx.saved_tensors
         weights = (values - output.index_select(0, groups)).conj().exp()
         return gradient.index_select(0, groups) * weights, None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *unused):
+        values, groups, output = ctx.saved_tensors
+        # Native forward AD normalizes the shifted exponentials directly.
+        # The rounded output can lose the entire log correction at large offsets.
+        terms, total, _ = _GroupedLogsumexp._terms(values, groups, output.shape[0])
+        return torch.zeros_like(output).index_add(0, groups, tangent * terms) / total
 
 
 def _packed_logsumexp_reduction(source, dims_adj, keepdim):
@@ -5405,52 +5452,103 @@ def _segment_reduce_ragged_dim(
     return _format_permuted_segment_reduction(source, out, dim_adj, keepdim)
 
 
-def _sorted_group_products(values: Tensor, groups: Tensor, output_size: int) -> Tensor:
-    r"""Multiply complex groups with packed segmented scans instead of unsupported atomics."""
-    from .segmented import segmented_scan
+def _real_group_products(values: Tensor, groups: Tensor, output_size: int) -> Tensor:
+    """Reduce real products in linear work without overflowing intermediate products."""
+    # Keep integer powers separate so long sequences of large factors and
+    # their reciprocals cancel exactly. Only the bounded fractional part
+    # needs a logarithm. Double precision leaves room for rounding its sum.
+    mantissa, exponent = torch.frexp(values)
+    shape = (output_size, *values.shape[1:])
+    power = groups.new_zeros(shape).index_add(0, groups, exponent.long())
+    logs = mantissa.abs().double().log2()
+    magnitude = (logs.new_zeros(shape).index_add(0, groups, logs) + power).exp2()
+    # Count negative zeros too. log2(0) + log2(inf) preserves 0 * inf = NaN.
+    negatives = groups.new_zeros(shape).index_add(0, groups, values.signbit().long())
+    return torch.where(negatives % 2 == 0, magnitude, -magnitude)
 
+
+def _sorted_group_products(values: Tensor, groups: Tensor, output_size: int) -> Tensor:
+    r"""Restore each group's scale only after multiplying all of its factors."""
     order = torch.argsort(groups, stable=True)
     sorted_groups = groups.index_select(0, order)
-    scanned = segmented_scan(values.index_select(0, order), sorted_groups, torch.mul)
+    scanned, power = _scaled_product_scan(values.index_select(0, order), sorted_groups)
     positions = torch.arange(groups.shape[0], device=groups.device)
     last = groups.new_full((output_size,), -1).scatter_reduce(0, sorted_groups, positions, "amax", include_self=True)
     # Empty groups read the leading multiplicative identity, without filtering
     # packed positions into another data-dependent output shape.
     padded = torch.cat((values.new_ones((1, *values.shape[1:])), scanned), dim=0)
-    return padded.index_select(0, last + 1)
+    powers = torch.cat((torch.zeros_like(padded[:1], dtype=power.dtype), power))
+    return _restore_product_scale(padded.index_select(0, last + 1), powers.index_select(0, last + 1))
+
+
+def _scaled_product_scan(values: Tensor, groups: Tensor) -> tuple[Tensor, Tensor]:
+    """Keep each prefix as a significand and a separate binary exponent.
+
+    Prefixes and suffixes can exceed the dtype range in opposite directions.
+    Renormalize at each scan step, before either partial product can overflow.
+    """
+    scale, exponent = _binary_scale(_component_magnitude(values))
+    product = values / scale
+    step = 1
+    while step < values.shape[0]:
+        same = (groups[step:] == groups[:-step]).reshape(-1, *([1] * (values.dim() - 1)))
+        combined = product[step:] * torch.where(same, product[:-step], 1)
+        scale, adjustment = _binary_scale(_component_magnitude(combined))
+        product = torch.cat((product[:step], combined / scale))
+        increment = torch.where(same, exponent[:-step], 0) + adjustment
+        exponent = torch.cat((exponent[:step], exponent[step:] + increment))
+        step *= 2
+    return product, exponent
 
 
 def _exclusive_group_products(values: Tensor, groups: Tensor) -> Tensor:
-    r"""Multiply every other group member without dividing by zeros or infinities."""
-    from .segmented import segmented_scan
-
+    """Multiply every other group member without dividing by the excluded value."""
     if values.shape[0] == 0:
         return values.clone()
     order = torch.argsort(groups, stable=True)
     sorted_groups = groups.index_select(0, order)
-    sorted_values = values.index_select(0, order)
-    carrier = _numeric_reduction_values(sorted_values, sorted_values.dtype, mean=False)
-    forward = segmented_scan(carrier, sorted_groups, torch.mul)
-    reverse = segmented_scan(carrier.flip(0), sorted_groups.flip(0), torch.mul).flip(0)
-    ones = carrier.new_ones((1, *carrier.shape[1:]))
-    previous = torch.cat((ones, forward[:-1]), dim=0)
-    following = torch.cat((reverse[1:], ones), dim=0)
-    same_previous = torch.cat((groups.new_zeros(1, dtype=torch.bool), sorted_groups[1:] == sorted_groups[:-1]))
-    same_following = torch.cat((sorted_groups[:-1] == sorted_groups[1:], groups.new_zeros(1, dtype=torch.bool)))
-    shape = (-1, *([1] * (values.dim() - 1)))
-    previous = torch.where(same_previous.reshape(shape), previous, torch.ones_like(previous)).to(values.dtype)
-    following = torch.where(same_following.reshape(shape), following, torch.ones_like(following)).to(values.dtype)
-    inverse = torch.argsort(order)
-    return (previous * following).index_select(0, inverse)
+    # An excluded product can overflow before multiplication by a small
+    # cotangent. Double backward also applies that scale before undoing it.
+    carrier = _wide_reduction_values(values.index_select(0, order))
+    forward, left_power = _scaled_product_scan(carrier, sorted_groups)
+    reverse, right_power = _scaled_product_scan(carrier.flip(0), sorted_groups.flip(0))
+    same = (sorted_groups[1:] == sorted_groups[:-1]).reshape(-1, *([1] * (values.dim() - 1)))
+
+    def exclude(prefix, suffix, identity):
+        pad = prefix.new_full((1, *prefix.shape[1:]), identity)
+        left = torch.cat((pad, torch.where(same, prefix[:-1], identity)))
+        right = torch.cat((torch.where(same, suffix[:-1].flip(0), identity), pad))
+        return left, right
+
+    previous, following = exclude(forward, reverse, 1)
+    left_power, right_power = exclude(left_power, right_power, 0)
+    result = _restore_product_scale(previous * following, left_power + right_power)
+    return result.index_select(0, torch.argsort(order))
+
+
+def _restore_product_scale(product, exponent):
+    # Apply normal powers in two steps. Even a very large exponent must keep
+    # an exact zero at zero instead of introducing a spurious 0 * infinity.
+    limit = int(math.log2(torch.finfo(product.real.dtype).tiny))
+    first = exponent.clamp(limit, 1 - limit)
+    second = (exponent - first).clamp(limit, 1 - limit)
+    ones = torch.ones_like(product.real)
+    return product * torch.ldexp(ones, first) * torch.ldexp(ones, second)
 
 
 class _GroupedProduct(torch.autograd.Function):
     r"""Product VJP with differentiable excluded factors at zeros and infinities."""
 
+    generate_vmap_rule = True
+
     @staticmethod
     def forward(values: Tensor, groups: Tensor, output_size: int) -> Tensor:
         carrier = _numeric_reduction_values(values, values.dtype, mean=False)
-        if carrier.dtype.is_complex:
+        if carrier.is_complex():
+            carrier = _wide_reduction_values(carrier)
+        if carrier.dtype == torch.float32 and carrier.device.type != "mps":
+            output = _real_group_products(carrier, groups, output_size)
+        elif carrier.is_floating_point() or carrier.is_complex():
             output = _sorted_group_products(carrier, groups, output_size)
         else:
             index = groups.reshape(-1, *([1] * (values.dim() - 1))).expand_as(values)
@@ -5460,14 +5558,22 @@ class _GroupedProduct(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
-        values, groups, _ = inputs
-        ctx.save_for_backward(values, groups, output)
+        values, groups, ctx.output_size = inputs
+        ctx.save_for_backward(values, groups)
+        ctx.save_for_forward(values, groups)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
-        values, groups, _ = ctx.saved_tensors
+        values, groups = ctx.saved_tensors
         products = _exclusive_group_products(values, groups)
         return grad_output.index_select(0, groups) * products.conj(), None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *unused):
+        values, groups = ctx.saved_tensors
+        products = _exclusive_group_products(values, groups)
+        output = products.new_zeros((ctx.output_size, *products.shape[1:]))
+        return output.index_add(0, groups, tangent * products).to(values.dtype)
 
 
 def _packed_prod_reduction(
@@ -11105,8 +11211,10 @@ _ATEN_HANDLER_TABLE: list[tuple] = [
     (aten.nanmean.default, _make_dim_reduction_handler(None, None, False)),
     (aten.nansum.default, _make_dim_reduction_handler(0, None, False)),
     (aten.std.correction, _make_dim_reduction_handler(None, None, True)),
+    (aten.std_mean.correction, _make_dim_reduction_handler(None, None, True)),
     (aten.sum.dim_IntList, _make_dim_reduction_handler(0, None, False)),
     (aten.var.correction, _make_dim_reduction_handler(None, None, True)),
+    (aten.var_mean.correction, _make_dim_reduction_handler(None, None, True)),
     # _elementwise_binary_handler
     *((op, _elementwise_binary_handler) for op in ATEN_BINARY_ELEMENTWISE_OPS),
     (aten.clamp_min.Tensor, _elementwise_binary_handler),

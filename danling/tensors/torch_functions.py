@@ -83,7 +83,6 @@ from .ops import (
     _physical_to_values_dim,
     _reduce,
     _reduce_none,
-    _reduce_none_pair,
     _run_layer_norm,
     _run_rms_norm,
     _stack_or_nest,
@@ -5492,13 +5491,29 @@ def prod(input: NestedTensor, dim: int | None = None, keepdim: bool = False, *, 
     return NestedTensorAtenRegistry[op](op, (input, dim, keepdim), {"dtype": dtype})
 
 
+def _moment_reduction(op, input, dim, unbiased, keepdim, correction):
+    # The two-argument overload takes a boolean unbiased flag, not an axis.
+    if isinstance(dim, bool):
+        unbiased, dim = dim, None
+    if unbiased is not None:
+        if correction is not None:
+            raise TypeError("unbiased and correction cannot be specified together")
+        correction = int(unbiased)
+    if op in (torch.ops.aten.std.correction, torch.ops.aten.var.correction) and (
+        dim is None or isinstance(dim, (list, tuple)) and not dim
+    ):
+        return _reduce_none(input, op, keepdim=keepdim, correction=correction)
+    return NestedTensorAtenRegistry[op](op, (input, dim), {"correction": correction, "keepdim": keepdim})
+
+
 @NestedTensorFuncRegistry.implement(torch.std, compile_safe=True)
 def std(
     input: NestedTensor,
     dim: int | Sequence[int] | None = None,
-    *,
-    correction: int = 1,
+    unbiased: bool | None = None,
     keepdim: bool = False,
+    *,
+    correction: int | float | None = None,
 ):
     r"""
     Calculates the standard deviation over the dimensions specified by `dim`.
@@ -5520,11 +5535,7 @@ def std(
         >>> torch.allclose(torch.std(nt, dim=1), torch.std(nt.tensor, dim=1))
         True
     """
-    if dim is None or isinstance(dim, (list, tuple)) and not dim:
-        return _reduce_none(input, torch.std, keepdim=keepdim, correction=correction)
-    dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
-    op = torch.ops.aten.std.correction
-    return NestedTensorAtenRegistry[op](op, (input, dims), {"correction": correction, "keepdim": keepdim})
+    return _moment_reduction(torch.ops.aten.std.correction, input, dim, unbiased, keepdim, correction)
 
 
 @NestedTensorFuncRegistry.implement(torch.sum)
@@ -5553,9 +5564,10 @@ def sum(input: NestedTensor, dim: int | Sequence[int] | None = None, keepdim: bo
 def var(
     input: NestedTensor,
     dim: int | Sequence[int] | None = None,
-    *,
-    correction: int = 1,
+    unbiased: bool | None = None,
     keepdim: bool = False,
+    *,
+    correction: int | float | None = None,
 ):
     r"""
     Calculates the variance over the dimensions specified by `dim`. `dim` can be a single dimension, list of
@@ -5578,20 +5590,30 @@ def var(
         >>> torch.allclose(torch.var(nt, dim=1), torch.var(nt.tensor, dim=1))
         True
     """
-    if dim is None or isinstance(dim, (list, tuple)) and not dim:
-        return _reduce_none(input, torch.var, keepdim=keepdim, correction=correction)
-    dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
-    op = torch.ops.aten.var.correction
-    return NestedTensorAtenRegistry[op](op, (input, dims), {"correction": correction, "keepdim": keepdim})
+    return _moment_reduction(torch.ops.aten.var.correction, input, dim, unbiased, keepdim, correction)
+
+
+@NestedTensorFuncRegistry.implement(torch.std_mean, compile_safe=True)
+def std_mean(
+    input: NestedTensor,
+    dim: int | Sequence[int] | None = None,
+    unbiased: bool | None = None,
+    keepdim: bool = False,
+    *,
+    correction: int | float | None = None,
+):
+    r"""Compute standard deviation and mean jointly over the selected logical dimensions."""
+    return _moment_reduction(torch.ops.aten.std_mean.correction, input, dim, unbiased, keepdim, correction)
 
 
 @NestedTensorFuncRegistry.implement(torch.var_mean, compile_safe=True)
 def var_mean(
     input: NestedTensor,
     dim: int | Sequence[int] | None = None,
-    *,
-    correction: int = 1,
+    unbiased: bool | None = None,
     keepdim: bool = False,
+    *,
+    correction: int | float | None = None,
 ):
     r"""
     Calculates the variance and mean over the dimensions specified by `dim`.
@@ -5615,15 +5637,7 @@ def var_mean(
         >>> torch.allclose(out[0], ref[0]) and torch.allclose(out[1], ref[1])
         True
     """
-    if dim is None or isinstance(dim, (list, tuple)) and not dim:
-        return _reduce_none_pair(input, torch.var_mean, keepdim=keepdim, correction=correction)
-    dims = list(dim) if isinstance(dim, (list, tuple)) else [dim]
-    var_mean_op = torch.ops.aten.var_mean.correction
-    return NestedTensorAtenRegistry[var_mean_op](
-        var_mean_op,
-        (input, dims),
-        {"correction": correction, "keepdim": keepdim},
-    )
+    return _moment_reduction(torch.ops.aten.var_mean.correction, input, dim, unbiased, keepdim, correction)
 
 
 # Shape Manipulation
@@ -7724,7 +7738,11 @@ _PACKED_ATEN_POINTWISE_OPS = tuple(
     torch.ops.aten.elu_backward.default,
 )
 _PUBLIC_ATEN_POINTWISE_OPS = (*ATEN_BINARY_ELEMENTWISE_OPS, *_PACKED_ATEN_POINTWISE_OPS)
-for _packed_operation in _PACKED_ATEN_POINTWISE_OPS:
+for _packed_operation in (
+    *_PACKED_ATEN_POINTWISE_OPS,
+    torch.ops.aten.std_mean.correction,
+    torch.ops.aten.var_mean.correction,
+):
     NestedTensorFuncRegistry.register(
         _packed_operation, _make_public_packed_aten_handler(_packed_operation), compile_safe=True
     )
