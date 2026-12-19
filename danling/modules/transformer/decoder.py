@@ -160,8 +160,9 @@ class TransformerDecoder(nn.Module):
         collected_weights: list[Tensor] = []
 
         for layer in self.layers:
-            layer_forward = partial(checkpoint, layer) if gradient_checkpoint and self.training else layer
-            layer_need_weights = torch.tensor(need_weights) if gradient_checkpoint and self.training else need_weights
+            layer_forward = (
+                partial(checkpoint, layer, use_reentrant=False) if gradient_checkpoint and self.training else layer
+            )
             output, weights = layer_forward(
                 output,
                 mem,
@@ -171,7 +172,7 @@ class TransformerDecoder(nn.Module):
                 mem_bias,
                 mem_mask,
                 mem_key_padding_mask,
-                layer_need_weights,
+                need_weights,
             )
             if need_weights:
                 collected_weights.append(weights)

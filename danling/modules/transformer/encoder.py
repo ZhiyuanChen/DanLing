@@ -132,9 +132,10 @@ class TransformerEncoder(nn.Module):
         collected_weights: list[Tensor] = []
 
         for layer in self.layers:
-            layer_forward = partial(checkpoint, layer) if gradient_checkpoint and self.training else layer
-            layer_need_weights = torch.tensor(need_weights) if gradient_checkpoint and self.training else need_weights
-            output, weights = layer_forward(output, attn_bias, attn_mask, key_padding_mask, layer_need_weights)
+            layer_forward = (
+                partial(checkpoint, layer, use_reentrant=False) if gradient_checkpoint and self.training else layer
+            )
+            output, weights = layer_forward(output, attn_bias, attn_mask, key_padding_mask, need_weights)
             if need_weights:
                 collected_weights.append(weights)
 
