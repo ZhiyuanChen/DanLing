@@ -1557,6 +1557,7 @@ def multi_head_attention_forward(
 
     # Structural padding cannot become visible through an explicit user mask.
     # PyTorch convention: True=ignore; floating masks use additive -inf.
+    active = None
     if isinstance(key, NestedTensor):
         structural_mask = ~_nested_sequence_valid_mask(key)
         if key_padding_mask is None:
@@ -1565,6 +1566,27 @@ def multi_head_attention_forward(
             key_padding_mask = key_padding_mask | structural_mask
         else:
             key_padding_mask = key_padding_mask.masked_fill(structural_mask, float("-inf"))
+
+        # With explicit weights an empty key sequence would turn padded softmax
+        # rows into NaNs, including in the shared projection gradients.
+        if need_weights and k_padded.size(0) and bias_k is None and not add_zero_attn:
+            nonempty = key._physical_shape[:, 0].nonzero().flatten()
+            if nonempty.numel() < len(key):
+                active = nonempty.to(query.device)
+                q_padded = q_padded.index_select(1, active)
+                k_padded = k_padded.index_select(1, active)
+                v_padded = v_padded.index_select(1, active)
+                key_padding_mask = key_padding_mask.index_select(0, active)
+
+                def select_heads(tensor):
+                    return tensor.unflatten(0, (len(key), num_heads)).index_select(0, active).flatten(0, 1)
+
+                if attn_mask is not None and attn_mask.ndim == 3:
+                    attn_mask = select_heads(attn_mask)
+                if static_k is not None:
+                    static_k = select_heads(static_k)
+                if static_v is not None:
+                    static_v = select_heads(static_v)
 
     # Single batched MHA call (replaces per-sample Python loop)
     output, weights = F.multi_head_attention_forward(
@@ -1594,6 +1616,12 @@ def multi_head_attention_forward(
         average_attn_weights=average_attn_weights,
         is_causal=is_causal,
     )
+
+    if active is not None:
+        # Native attention over zero keys gives zero context before projection.
+        empty = output.new_zeros(()) if out_proj_bias is None else out_proj_bias.to(output)
+        output = empty.expand(output.size(0), len(query), output.size(2)).index_copy(1, active, output)
+        weights = weights.new_zeros((len(query), *weights.shape[1:])).index_copy(0, active, weights)
 
     # Transpose back to match query's batch_first convention
     if query.batch_first:

@@ -1896,6 +1896,27 @@ class TestMultiHeadAttentionForward:
         expected_grad = torch.autograd.grad(expected.sum(), (*query_ref, *key_ref, *reference.parameters()))
         torch.testing.assert_close(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
 
+    @pytest.mark.parametrize("cross", [False, True])
+    def test_mixed_empty_keys(self, device, cross):
+        model = nn.MultiheadAttention(4, 2, batch_first=True, device=device)
+        with torch.no_grad():
+            model.out_proj.bias.fill_(0.25)
+        keys = [torch.randn(n, 4, device=device, requires_grad=True) for n in (0, 3)]
+        queries = [torch.randn(2, 4, device=device, requires_grad=True) for _ in keys] if cross else keys
+        key = NT(keys)
+        query = NT(queries, ragged_dims=(0,)) if cross else key
+        output, weights = model(query, key, key)
+        reference = [model(q[None], k[None], k[None]) for q, k in zip(queries, keys)]
+        expected = tuple(result[0] for result, _ in reference)
+        torch.testing.assert_close(output.unbind(), expected)
+        torch.testing.assert_close(weights[0], torch.zeros_like(weights[0]))
+        torch.testing.assert_close(weights[1], reference[1][1][0])
+        inputs = (*keys, *(queries if cross else ()), *model.parameters())
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().square().sum(), inputs),
+            torch.autograd.grad(sum(part.square().sum() for part in expected), inputs),
+        )
+
     @pytest.mark.parametrize("batch_first", [True, False])
     def test_dense_query_empty_batch(self, device, batch_first):
         model = nn.MultiheadAttention(8, 2, batch_first=batch_first).to(device).train()
