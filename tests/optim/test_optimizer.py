@@ -107,11 +107,15 @@ class TestOptimizerContainer:
         assert result.grad_norm is None
         torch.testing.assert_close(parameter, initial)
 
-    def test_added_group(self, parameter, container):
+    @pytest.mark.parametrize("replace", [False, True])
+    def test_changed_parameters(self, parameter, container, replace):
         added = nn.Parameter(torch.ones(1))
         parameter.grad = torch.zeros_like(parameter)
         assert container.has_nan_inf_grad() is False
-        container.optimizer.add_param_group({"params": [added]})
+        if replace:
+            container.optimizer.param_groups[0]["params"][0] = added
+        else:
+            container.optimizer.add_param_group({"params": [added]})
         added.grad = torch.full_like(added, float("inf"))
         assert container.step(skip_nonfinite_grad=True).stepped is False
         torch.testing.assert_close(added, torch.ones(1))

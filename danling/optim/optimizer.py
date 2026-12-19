@@ -150,7 +150,7 @@ class OptimizerParameterCache:
     def __init__(self, optimizer: optim.Optimizer | None = None) -> None:
         self._optimizer = optimizer
         self._parameters = None
-        self._group_signature: tuple[tuple[int, int], ...] | None = None
+        self._group_signature: tuple[tuple[int, ...], ...] | None = None
 
     def invalidate(self) -> None:
         self._parameters = None
@@ -168,7 +168,7 @@ class OptimizerParameterCache:
         if self._optimizer is None:
             return []
 
-        group_signature = tuple((id(group["params"]), len(group["params"])) for group in self._optimizer.param_groups)
+        group_signature = tuple(tuple(map(id, group["params"])) for group in self._optimizer.param_groups)
         if self._parameters is not None and self._group_signature == group_signature:
             return self._parameters
 
