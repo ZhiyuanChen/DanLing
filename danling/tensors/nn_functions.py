@@ -3546,6 +3546,28 @@ def _gaussian_nll_loss_packed(input, target, var, full=False, eps=1e-6, reductio
     raise ValueError(f"{reduction} is not valid")
 
 
+def _nll_target_values(input: NestedTensor, target: NestedTensor) -> Tensor:
+    r"""Read class indices in the same position order as the packed NLL input."""
+    from .aten_functions import _packed_without_dim
+    from .ops import _expand_nested_as_values
+
+    # Native NLL receives [positions, classes, ...] after packing. Equal row
+    # counts do not establish which logical position each packed row denotes.
+    values = input.values()
+    positions = values.select(1, 0) if values.size(1) else values.sum(1)
+    reference = _packed_without_dim(input, input._static_dims[0], positions)
+    if reference.batch_first != target.batch_first and target.dim() > 1:
+        target = target.transpose(0, 1)
+    if reference._has_same_layout(target):
+        return target.values()
+    message = "NLL input and target element shapes must match"
+    if not type(input)._meta_tensor_equal(
+        reference._physical_shape, target._physical_shape, message, runtime_assert=True
+    ):
+        raise ValueError(message)
+    return _expand_nested_as_values(reference, target)
+
+
 def _make_loss_handler(n_tensor_args):
     r"""Align loss operands by sample before calling the packed dense kernel."""
 
@@ -3622,6 +3644,13 @@ def _make_loss_handler(n_tensor_args):
                     if values is None:
                         raise ValueError("Loss tensor argument cannot be aligned with the NestedTensor input")
                     return values
+                if (
+                    _fn is F.nll_loss
+                    and value is tensor_args[1]
+                    and reference is tensor_args[0]
+                    and reference._static_dims
+                ):
+                    return _nll_target_values(reference, value)
                 type(reference)._meta_tensor_equal(
                     reference._offsets,
                     value._offsets,

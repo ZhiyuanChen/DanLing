@@ -567,6 +567,19 @@ class TestClassificationLosses:
         reference = F.nll_loss(reference_input.log_softmax(dim=-1), reference_target, reduction="sum")
         assert_close(output, reference)
 
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    def test_nll_permuted_labels(self, device, backend, isolated_compiler):
+        labels = [torch.tensor(rows, device=device) for rows in ([[0, 1, 2], [2, 1, 0]], [[1, 2], [0, 1], [1, 1]])]
+        parts = [torch.randn(3, *target.shape, device=device).log_softmax(0).requires_grad_() for target in labels]
+        scores = NT(parts, ragged_dims=(1, 2))
+        targets = NT(labels, ragged_dims=(1, 0))
+        loss = F.nll_loss if backend is None else torch.compile(F.nll_loss, backend=backend, fullgraph=True)
+        actual = loss(scores, targets)
+        expected = sum(F.nll_loss(x[None], y[None], reduction="sum") for x, y in zip(parts, labels))
+        expected = expected / sum(target.numel() for target in labels)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, parts), torch.autograd.grad(expected, parts))
+
     def test_soft_margin_loss(self, device, float_dtype):
         inp = nested_rand([(2, 3), (1, 3)], device, float_dtype)
         tgt = NT(
