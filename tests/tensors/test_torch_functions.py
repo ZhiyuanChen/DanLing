@@ -1812,6 +1812,75 @@ class TestDist:
 
 class TestEinsum:
 
+    @pytest.mark.parametrize(
+        "equation,shape,rows,batched",
+        [
+            ("...ij,jk->...ik", (4, 2, 3), 3, False),
+            ("...ij,...jk->...ik", (2, 3), 1, False),
+            ("...i,...ij->...j", (3,), 1, False),
+            ("...ij,...jk->...ik", (2, 4, 3), 1, True),
+            ("...i,...ij->...j", (2, 3), 1, True),
+        ],
+    )
+    def test_ragged_columns(self, device, equation, shape, rows, batched):
+        parts = [torch.randn(rows, n, device=device, requires_grad=True) for n in (2, 4)]
+        weight = torch.randn(shape, device=device, requires_grad=True)
+        actual = torch.einsum(equation, weight, NT(parts, batch_first=False)).unbind(1)
+        expected = [torch.einsum(equation, weight[i] if batched else weight, part) for i, part in enumerate(parts)]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        inputs = (weight, *parts)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, probes), torch.autograd.grad(expected, inputs, probes)
+        )
+
+    def test_projection_promotion(self, device):
+        parts = [torch.randn(n, 1, device=device) for n in (2, 4)]
+        weight = torch.randn(3, 1, 2, dtype=torch.float64, device=device)
+        actual = torch.einsum("bls,hsk->bhlk", NT(parts), weight)
+        expected = [torch.einsum("ls,hsk->hlk", part, weight) for part in parts]
+        torch.testing.assert_close(actual.unbind(), expected)
+
+    @pytest.mark.parametrize("equation", ["ij,jk->ik", "ij,...jk->...ik"])
+    @pytest.mark.parametrize("batch_first", [False, True])
+    def test_singleton_contraction(self, device, equation, batch_first):
+        parts = [torch.randn(n, 1, device=device, requires_grad=True) for n in (2, 4)]
+        shape = (2, 3, 2) if "..." in equation else (3, 2)
+        weight = torch.randn(shape, device=device, requires_grad=True)
+        actual = torch.einsum(equation, NT(parts, batch_first=batch_first), weight).unbind(0 if batch_first else 1)
+        expected = [torch.einsum(equation, part, weight) for part in parts]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.ones_like(part) for part in expected]
+        inputs = (*parts, weight)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, probes), torch.autograd.grad(expected, inputs, probes)
+        )
+
+    @pytest.mark.parametrize("equation", ["bhk,bhlk->bhl", "bhl,bhlv->bhv"])
+    def test_transposed_heads(self, device, equation):
+        parts = [torch.arange(4 * n, device=device, dtype=torch.float64).reshape(2, n, 2) for n in (2, 3)]
+        for part in parts:
+            part.requires_grad_()
+        states = NT(parts).transpose(1, 3)
+        if equation == "bhk,bhlk->bhl":
+            lhs = torch.ones(2, 2, 2, device=device, dtype=torch.float64, requires_grad=True)
+            inputs = (lhs, *parts)
+            weights = lhs.unbind()
+        else:
+            weights = [torch.ones_like(part[..., 0], requires_grad=True) for part in parts]
+            inputs = (*weights, *parts)
+            lhs = NT(weights)
+        actual = torch.einsum(equation, lhs, states).unbind()
+        expected = [
+            torch.einsum(equation.replace("b", ""), weight, part.transpose(0, 2))
+            for weight, part in zip(weights, parts)
+        ]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, probes), torch.autograd.grad(expected, inputs, probes)
+        )
+
     @staticmethod
     def _einsum_operands(
         equation,
@@ -3613,6 +3682,53 @@ class TestLogicOps:
 
 class TestMatrixMultiplication:
 
+    @pytest.mark.parametrize("operation", [torch.matmul, torch.bmm])
+    @pytest.mark.parametrize("autocast", [False, True])
+    @pytest.mark.parametrize("contract", [False, True])
+    def test_jagged_accumulation(self, device, operation, autocast, contract):
+        dtype = torch.float32 if autocast else torch.float16
+        left = [
+            torch.full((n, n if contract else 2), 300, device=device, dtype=dtype, requires_grad=True) for n in (2, 4)
+        ]
+        signs = torch.tensor([[300, -300], [-300, 300]], device=device, dtype=dtype)
+        right = [signs.repeat(n // 2, 1) if contract else signs.repeat(1, n // 2) for n in (2, 4)]
+        with torch.autocast(device_type=device.type, enabled=autocast):
+            actual = operation(NT(left), NT(right)).unbind()
+            expected = [a @ b for a, b in zip(left, right)]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.full_like(part, 300) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, left, probes), torch.autograd.grad(expected, left, probes)
+        )
+
+    def test_rectangular_gram(self, device):
+        parts = [torch.randn(m, n, device=device, requires_grad=True) for m, n in ((5, 3), (4, 2))]
+        matrices = NT(parts)
+        actual = (matrices @ matrices.transpose(-1, -2)).unbind()
+        expected = [part @ part.T for part in parts]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, parts, probes), torch.autograd.grad(expected, parts, probes)
+        )
+
+    @pytest.mark.parametrize("operation", [torch.bmm, torch.matmul])
+    @pytest.mark.parametrize("square", [True, False])
+    def test_transposed_scores(self, device, square, operation):
+        lengths = (2, 4, 2)
+        left = [torch.randn(n, n, dtype=torch.float64, device=device, requires_grad=True) for n in lengths]
+        right = [
+            torch.randn(n, n if square else 3, dtype=torch.float64, device=device, requires_grad=True) for n in lengths
+        ]
+        actual = operation(NT(left).transpose(1, 2), NT(right)).unbind()
+        expected = [a.T @ b for a, b in zip(left, right)]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        inputs = (*left, *right)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, probes), torch.autograd.grad(expected, inputs, probes)
+        )
+
     @staticmethod
     def _complementary_matmul_inputs(lengths, device):
         left = [torch.randn(length, 3, 2, device=device, requires_grad=True) for length in lengths]
@@ -4688,6 +4804,53 @@ class TestMatrixMultiplication:
 
 class TestMatrixOps:
     """Tests for matrix/linalg ops registered in torch_functions.py."""
+
+    @pytest.mark.parametrize("batched", [False, True])
+    @pytest.mark.parametrize("batch_first", [False, True])
+    @pytest.mark.parametrize(
+        "operation", ["solve", "inv", "svd", "svd_u", "qr", "eigh", "cholesky", "matrix_power", "matrix_exp", "exp"]
+    )
+    def test_square_derivatives(self, device, operation, batched, batch_first):
+        shapes = [(n, 3, 3) if batched else (n, n) for n in (2, 3)]
+        bases = [torch.randn(shape, device=device, dtype=torch.float64) for shape in shapes]
+        parts = [(x @ x.mT / 10 + torch.eye(x.size(-1), device=device)).requires_grad_() for x in bases]
+
+        def apply(x):
+            if operation == "solve":
+                return torch.linalg.solve(x, x.square() if batch_first else x[..., :1].square())
+            if operation == "svd":
+                return torch.linalg.svd(x)[1]
+            if operation == "svd_u":
+                return torch.linalg.svd(x)[0]
+            if operation in ("qr", "eigh"):
+                return getattr(torch.linalg, operation)(x)[0]
+            if operation == "exp":
+                return torch.linalg.matrix_exp(x)
+            if operation == "matrix_power":
+                return torch.linalg.matrix_power(x, 2)
+            if operation == "matrix_exp":
+                return torch.matrix_exp(x)
+            return getattr(torch.linalg, operation)(x)
+
+        actual = apply(NT(parts, batch_first=batch_first)).unbind(0 if batch_first else 1)
+        expected = [apply(part) for part in parts]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, parts, probes), torch.autograd.grad(expected, parts, probes)
+        )
+
+    def test_transposed_solve(self, device):
+        left = [torch.randn(n, 3, 3, device=device, dtype=torch.float64, requires_grad=True) for n in (2, 4)]
+        right = [torch.randn_like(x, requires_grad=True) for x in left]
+        actual = torch.linalg.solve(NT(left).transpose(-2, -1), NT(right)).unbind()
+        expected = [torch.linalg.solve(x.mT, y) for x, y in zip(left, right)]
+        torch.testing.assert_close(actual, expected)
+        probes = [torch.randn_like(part) for part in expected]
+        inputs = (*left, *right)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, inputs, probes), torch.autograd.grad(expected, inputs, probes)
+        )
 
     @pytest.mark.parametrize("operation", [torch.det, torch.linalg.det])
     def test_view_of_determinants_gradients(self, device, operation):
