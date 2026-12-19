@@ -31,6 +31,7 @@ from danling.optim.optimizer import normalize_scheduler_interval
 
 from .base_runner import BaseRunner
 from .config import RunnerConfig
+from .mixins.fp8 import normalize_precision_name
 from .torch_runner import TorchRunner
 
 with try_import() as ds:
@@ -76,8 +77,8 @@ class DeepSpeedRunner(TorchRunner):
                 stacklevel=2,
             )
         # DeepSpeed always uses the file backend; "auto" and "dcp" both fold to "file".
-        coerced = "file" if requested_backend in {"auto", "dcp"} else requested_backend
-        config["ckpt"]["backend"] = self._validate_checkpoint_backend(coerced)
+        if requested_backend in {"auto", "dcp"}:
+            config["ckpt"]["backend"] = "file"
         super().__init__(config)
 
     def materialize_model(self) -> None:
@@ -106,13 +107,10 @@ class DeepSpeedRunner(TorchRunner):
         if self.model is None:
             raise ValueError("cannot materialize DeepSpeed model: model is not initialized")
 
-        model = self.materialize_model_values(self.model)
-        self.model = model
+        self.model = self.materialize_model_values(self.model)
         if self.fp8_enabled:
             self.apply_fp8_module_policy_to_model_parts()
-            model = self.model
-        model = self.compile_model(model)
-        self.model = model
+        self.model = self.compile_model(self.model)
 
         if self.ema is not None:
             self.ema = self.ema.to(self.device)
@@ -163,13 +161,11 @@ class DeepSpeedRunner(TorchRunner):
             if batch_size is not None:
                 ds_config["train_micro_batch_size_per_gpu"] = batch_size
 
-        precision = self.precision
-        if precision is not None:
-            normalized_precision = str(precision).lower().replace("-", "_")
-            if normalized_precision in {"fp16", "float16", "half"} and "fp16" not in ds_config:
-                ds_config["fp16"] = {"enabled": True}
-            if normalized_precision in {"bf16", "bfloat16"} and "bf16" not in ds_config:
-                ds_config["bf16"] = {"enabled": True}
+        precision = normalize_precision_name(self.precision)
+        if precision in {"fp16", "float16", "half"}:
+            ds_config.setdefault("fp16", {"enabled": True})
+        elif precision in {"bf16", "bfloat16"}:
+            ds_config.setdefault("bf16", {"enabled": True})
 
         return ds_config
 
@@ -194,26 +190,21 @@ class DeepSpeedRunner(TorchRunner):
         and hands step schedulers to DeepSpeed while keeping epoch/metric
         schedulers under runner control.
         """
-        ds_config = self.get_deepspeed_config()
-        self.deepspeed_config = ds_config
-        runner_scheduler = self.scheduler
+        self.deepspeed_config = self.get_deepspeed_config()
         # DeepSpeed should own only per-step schedulers. Epoch and metric schedulers
         # still need the runner's explicit step boundary and metric resolution path.
-        deepspeed_scheduler = self._resolve_deepspeed_scheduler(runner_scheduler)
-        self._runner_owns_scheduler = runner_scheduler is not None and deepspeed_scheduler is None
+        deepspeed_scheduler = self._resolve_deepspeed_scheduler(self.scheduler)
+        self._runner_owns_scheduler = self.scheduler is not None and deepspeed_scheduler is None
         model_engine, optimizer, _, scheduler = deepspeed.initialize(
             model=self.model,
             optimizer=self.optimizer,
             lr_scheduler=deepspeed_scheduler,
-            config=ds_config,
+            config=self.deepspeed_config,
         )
         self.model = model_engine
         self.optimizer = optimizer
-        self.scheduler = (
-            scheduler
-            if deepspeed_scheduler is not None and scheduler is not None
-            else (deepspeed_scheduler if deepspeed_scheduler is not None else runner_scheduler)
-        )
+        if deepspeed_scheduler is not None and scheduler is not None:
+            self.scheduler = scheduler
 
     def _bind_optimizer_container(self) -> None:
         self.optimizer_container = None

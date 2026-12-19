@@ -167,6 +167,10 @@ class MaskedRunner(TorchRunner):
   backward pass in range and cancels when the optimizer step normalizes
   the window.
 
+When DanLing builds the pipeline loaders, the first stage owns each random
+sample and sends the paired supervision to the last stage. Other stages
+advance a step cursor without loading a second copy of the sample.
+
 Pipeline `max_grad_norm` uses one model norm across stages and DTensor meshes.
 Runner-owned fp16 scales the backward loss on the final pipeline stage, keeps
 scales consistent on overflow, and includes scaler state in full checkpoints.
@@ -248,7 +252,7 @@ Full-state checkpoints include split-keyed dataloader progress under the top-lev
 - `BaseRunner.load_checkpoint()` restores dataloaders after model/EMA/optimizer/scheduler state.
 - DCP stores RNG, dataloader and FT state under rank-specific keys, retaining the public payload shape when loaded.
 - With TorchFT enabled, each replica's local checkpoint takes precedence for its dataloader, RNG and Manager state.
-- `ParallelRunner` middle-stage proxy loaders save their placeholder cursor along with the underlying loader state.
+- Pipeline proxy loaders save their cursor without fetching the first stage's samples.
 
 A full checkpoint records the active split, any observed end of input,
 completed splits, local loss and metric accumulators, and early stopping
@@ -509,6 +513,12 @@ builds a `torch.distributed.pipelining` schedule internally from
 non-interleaved for current pipeline+FSDP stability, with migration to
 `"Interleaved1F1B"` planned after upstream issue
 `pytorch/pytorch#164756` is resolved.
+
+If you wrap a stage in DDP inside `parallelize_model`, use the process
+group containing that stage's replicas. For runner-built schedules,
+DanLing compiles the inner module so PyTorch still recognizes DDP.
+Metadata inference leaves gradient reduction to the schedule, which
+synchronizes the accumulated gradients on the final microbatch backward.
 
 ## Platform support
 

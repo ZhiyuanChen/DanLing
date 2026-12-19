@@ -38,16 +38,12 @@ def test_translates_supported_options() -> None:
     kwargs = build_fsdp2_kwargs(
         config={
             "enabled": True,
-            "mode": "full_shard",
             "reshard_after_forward": False,
             "ignored_params": [ignored_param],
         },
         mesh="mesh",
         mixed_precision_policy="mp",
         offload_policy="offload",
-        config_name="fsdp",
-        supported_keys={"enabled", "mode", "reshard_after_forward", "ignored_params"},
-        support_hint="mesh/reshard_after_forward/mixed_precision_policy/offload_policy",
     )
 
     assert kwargs["mesh"] == "mesh"
@@ -63,9 +59,6 @@ def test_accepts_torchtitan_reshard_names() -> None:
         mesh="mesh",
         mixed_precision_policy=None,
         offload_policy=None,
-        config_name="fsdp",
-        supported_keys={"reshard_after_forward"},
-        support_hint="reshard_after_forward",
         pipeline_enabled=True,
     )
 
@@ -81,7 +74,4 @@ def test_rejects_unsupported_options() -> None:
             mesh="mesh",
             mixed_precision_policy=None,
             offload_policy=None,
-            config_name="fsdp",
-            supported_keys=set(),
-            support_hint="mesh/reshard_after_forward/mixed_precision_policy/offload_policy",
         )

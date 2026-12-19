@@ -76,29 +76,25 @@ class ParallelTopology:
             raise ValueError(f"invalid {label}: at most one axis degree may be -1 for auto-fill, got {inferred_axes}")
 
         for axis, degree in axis_degrees.items():
-            if degree == -1:
-                continue
-            if degree < 1:
+            if degree != -1 and degree < 1:
                 raise ValueError(f"invalid {label}: axis degrees must be positive integers, got {axis}={degree}")
 
-        known_topology_size = prod(degree for degree in axis_degrees.values() if degree != -1)
+        known_size = prod(degree for degree in axis_degrees.values() if degree != -1)
         if inferred_axes:
-            inferred_axis = inferred_axes[0]
-            if world_size % known_topology_size != 0:
+            degree, remainder = divmod(world_size, known_size)
+            if remainder:
                 axis_product = " * ".join(f"{axis}({degree})" for axis, degree in axis_degrees.items())
                 raise ValueError(
                     f"invalid {label}: WORLD_SIZE({world_size}) must be divisible by "
-                    f"known axis product {axis_product} = {known_topology_size}"
+                    f"known axis product {axis_product} = {known_size}"
                 )
-            axis_degrees[inferred_axis] = world_size // known_topology_size
-
-        topology_size = prod(axis_degrees.values())
-        if topology_size != world_size:
+            axis_degrees[inferred_axes[0]] = degree
+        elif known_size != world_size:
             axis_product = " * ".join(f"{axis}({degree})" for axis, degree in axis_degrees.items())
-            raise ValueError(f"invalid {label}: WORLD_SIZE({world_size}) must equal {axis_product} = {topology_size}")
+            raise ValueError(f"invalid {label}: WORLD_SIZE({world_size}) must equal {axis_product} = {known_size}")
 
         axis_ranks: dict[str, int] = {}
-        stride = topology_size
+        stride = world_size
         for axis, degree in axis_degrees.items():
             stride //= degree
             axis_ranks[axis] = (rank // stride) % degree
@@ -133,18 +129,10 @@ class ParallelTopology:
         return tuple(self.axes.values())
 
     def axis_degree(self, axis: str, default: int | None = None) -> int:
-        if axis in self.axes:
-            return self.axes[axis]
-        if default is not None:
-            return default
-        raise KeyError(axis)
+        return self.axes[axis] if default is None else self.axes.get(axis, default)
 
     def axis_rank(self, axis: str, default: int | None = None) -> int:
-        if axis in self.ranks:
-            return self.ranks[axis]
-        if default is not None:
-            return default
-        raise KeyError(axis)
+        return self.ranks[axis] if default is None else self.ranks.get(axis, default)
 
     def domain_axes(self, domain: str) -> tuple[str, ...]:
         return self.domains[domain]
@@ -164,13 +152,11 @@ class ParallelTopology:
             raise ValueError(f"invalid parallel topology coordinates: unknown axes {unknown}")
 
         rank = 0
-        stride = self.world_size
         for axis, degree in self.axes.items():
-            stride //= degree
             coordinate = int(coordinates.get(axis, 0))
-            if coordinate < 0 or coordinate >= degree:
+            if not 0 <= coordinate < degree:
                 raise ValueError(f"invalid parallel topology coordinates: {axis}={coordinate} is outside [0, {degree})")
-            rank += coordinate * stride
+            rank = rank * degree + coordinate
         return rank
 
 

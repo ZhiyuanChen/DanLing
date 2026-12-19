@@ -72,6 +72,7 @@ from .compile import Compiler
 from .config import RunnerConfig, normalize_stack_name
 from .loss import Loss, LossBatch, as_loss, criterion_loss, normalizer
 from .mixins import Fp8Mixin
+from .mixins.fp8 import normalize_precision_name
 from .telemetry import LoopTelemetry, RuntimeDiagnostics
 from .utils import RunnerMode, get_precision, on_main_process
 
@@ -690,12 +691,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             torch.backends.cudnn.allow_tf32 = False
         torch.use_deterministic_algorithms(True, warn_only=True)
 
-    @staticmethod
-    def _normalized_precision_name(precision: str | None) -> str:
-        if precision is None:
-            return ""
-        return str(precision).strip().lower().replace("-", "_")
-
     def runner_owns_grad_scaling(self) -> bool:
         """Whether this runner should own AMP gradient scaling."""
 
@@ -705,7 +700,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Bind the AMP grad scaler for runner-owned fp16 training."""
 
         self.grad_scaler = None
-        precision = self._normalized_precision_name(self.precision)
+        precision = normalize_precision_name(self.precision)
         if precision not in {"fp16", "float16", "half"}:
             return
         if not self.runner_owns_grad_scaling():
@@ -714,7 +709,10 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             raise ValueError("precision='fp16' cannot be combined with FP8 autocast")
         if self.device.type != "cuda":
             raise ValueError("runner-owned fp16 precision requires a CUDA device; use bf16 or a backend-owned scaler")
-        self.grad_scaler = torch.amp.GradScaler(device=self.device.type)
+        self.grad_scaler = self._make_grad_scaler()
+
+    def _make_grad_scaler(self):
+        return torch.amp.GradScaler(device=self.device.type)
 
     def update_ema(self) -> None:
         """Update EMA weights after a successful optimizer step."""
@@ -937,41 +935,13 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             model = model._orig_mod if isinstance(model, OptimizedModule) else model.module
         return model
 
-    def _iter_unique_parameters(self, modules: Sequence[nn.Module]) -> Iterator[nn.Parameter]:
-        seen: set[int] = set()
-        for module in modules:
-            for parameter in module.parameters():
-                parameter_id = id(parameter)
-                if parameter_id in seen:
-                    continue
-                seen.add(parameter_id)
-                yield parameter
-
-    def _iter_unique_named_parameters(
-        self, modules: Sequence[nn.Module], prefixes: Sequence[str] | None = None
-    ) -> Iterator[tuple[str, nn.Parameter]]:
-        seen: set[int] = set()
-        if prefixes is None:
-            prefixes = ("",) * len(modules)
-        if len(prefixes) != len(modules):
-            raise ValueError("prefix count must match module count")
-        for module, prefix in zip(modules, prefixes):
-            for name, parameter in module.named_parameters():
-                parameter_id = id(parameter)
-                if parameter_id in seen:
-                    continue
-                seen.add(parameter_id)
-                yield f"{prefix}{name}", parameter
-
     def iter_optimizer_parameters(self) -> Iterator[nn.Parameter]:
-        if self.model is None:
-            return
-        yield from self._iter_unique_parameters((self.unwrap(self.model),))
+        for _, parameter in self.iter_optimizer_named_parameters():
+            yield parameter
 
     def iter_optimizer_named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
-        if self.model is None:
-            return
-        yield from self._iter_unique_named_parameters((self.unwrap(self.model),))
+        if self.model is not None:
+            yield from self.unwrap(self.model).named_parameters()
 
     def _optimizer_param_group_options(
         self,

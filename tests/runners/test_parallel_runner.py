@@ -106,6 +106,222 @@ class TinyParallelRunner(CpuParallelRunner):
         self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
 
 
+class _PairStream(torch.utils.data.IterableDataset):
+    def __iter__(self):
+        worker = torch.utils.data.get_worker_info()
+        indices = range(12)
+        if worker is not None:
+            indices = indices[worker.id :: worker.num_workers]
+        for _ in indices:
+            sample = torch.rand(1)
+            yield sample, sample.clone()
+
+
+class _SizedPairStream(_PairStream):
+    def __len__(self):
+        return 12
+
+
+def _collate_pairs(batch):
+    inputs, targets = torch.utils.data.default_collate(batch)
+    return {"input": inputs, "target": targets, "loss_normalizer": len(batch)}
+
+
+def _pipeline_infer_worker(rank: int, world_size: int, root: str) -> None:
+    class Runner(CpuParallelRunner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = nn.Linear(1, 1, bias=False)
+            nn.init.ones_(self.model.weight)
+            self.criterion = nn.MSELoss()
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+
+    configure_distributed_env(rank, world_size)
+    runner = Runner(
+        {
+            "workspace.root": root,
+            "dist.backend": "gloo",
+            "logging.enabled": False,
+            **_parallel_config(pipeline=world_size, pipeline_microbatches=2),
+        }
+    )
+    try:
+        batches = (torch.full((2, 1), float(index)) for index in range(3))
+        runner.dataloaders["infer"] = batches
+        assert list(runner.infer(steps=0, stream=True)) == []
+        assert list(runner.infer(steps=1, stream=True)) == ([[0.0, 0.0]] if rank else [[]])
+        runner.dataloaders["train"] = [(torch.ones(2, 1), torch.zeros(2, 1))]
+        assert runner.train_epoch()["loss"] == pytest.approx(1.0)
+        # Each stage now multiplies by 0.8. Resume at the second input.
+        assert runner.infer(steps=5) == pytest.approx([0.64, 0.64, 1.28, 1.28] if rank else [])
+        if rank:
+            torch.testing.assert_close(next(batches), torch.zeros(2, 1))
+    finally:
+        runner.close()
+
+
+def _pipeline_pairs_worker(rank: int, world_size: int, root: str, shift: int, source: str) -> None:
+    class Pairs:
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, index):
+            sample = torch.rand(1) + rank
+            return sample, sample.clone()
+
+    class Shift(nn.Module):
+        def forward(self, inputs):
+            return inputs + shift
+
+    def collate_stage(batch):
+        values = torch.ones(len(batch), 1)
+        if rank == 0:
+            return {"input": values}
+        return {"target": values, "loss_normalizer": len(batch)}
+
+    class Runner(CpuParallelRunner):
+        collate_fn = staticmethod(_collate_pairs)
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = nn.Linear(1, 1, bias=False)
+            nn.init.ones_(self.model.weight)
+            self.criterion = nn.MSELoss(reduction="sum")
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.0)
+            self.datasets["train"] = {"stream": _SizedPairStream, "unsized": _PairStream, "mixed": _PairStream}.get(
+                source, Pairs
+            )()
+            if source == "mixed":
+                self.collate_fn = collate_stage
+            if source == "manual" or (source == "mixed" and rank == world_size - 1):
+                self.dataloaders["train"] = StatefulDataLoader(
+                    self.datasets["train"], batch_size=4, collate_fn=collate_stage
+                )
+
+        def parallelize_model(self, model):
+            return nn.Sequential(model, Shift())
+
+    configure_distributed_env(rank, world_size)
+    runner = Runner(
+        {
+            "workspace.root": root,
+            "dist.backend": "gloo",
+            "logging.enabled": False,
+            "logging.interval": 0,
+            "dataloader": {"batch_size": 4, "num_workers": 2 if source == "stream" else 0, "drop_last": True},
+            **_parallel_config(pipeline=world_size, pipeline_microbatches=2),
+        }
+    )
+    try:
+        expected = (world_size * shift) ** 2
+        assert runner.train_epoch()["loss"] == pytest.approx(expected)
+        # Each worker drops its own two-sample tail.
+        assert runner.train_state.global_step == {"stream": 2, "unsized": 3, "mixed": 3}.get(source, 1)
+        inputs = torch.ones(4, 1)
+        batch = {"input": inputs, "target": inputs.clone(), "loss_normalizer": 8} if rank == 0 else None
+        _, loss = runner.evaluate_step(batch)
+        if rank == world_size - 1:
+            assert loss.item() == pytest.approx(expected / 2)
+    finally:
+        runner.close()
+
+
+def _pipeline_replica_worker(rank, world_size, root, compiled, bucket_view):
+    class Runner(CpuParallelRunner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = nn.Linear(1, 1, bias=False)
+            nn.init.ones_(self.model.weight)
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+            self.criterion = nn.MSELoss()
+
+        def parallelize_model(self, model):
+            return nn.parallel.DistributedDataParallel(
+                model, process_group=self.parallel.group("data"), gradient_as_bucket_view=bucket_view
+            )
+
+    configure_distributed_env(rank, world_size)
+    runner = Runner(
+        {
+            "workspace.root": root,
+            "dist.backend": "gloo",
+            "logging.enabled": False,
+            "compile": {"enabled": compiled, "backend": "aot_eager"},
+            "accum_steps": 2 if bucket_view else 1,
+            **_parallel_config(replicate=2, pipeline=2, pipeline_microbatches=2),
+        }
+    )
+    try:
+        inputs = torch.full((4, 1), float(1 + runner.data_rank))
+        batch = (inputs, torch.zeros_like(inputs)) if runner.pipeline_has_first_stage else None
+        expected = 1.0
+        for _ in range(3):
+            runner.train_step(batch)
+            if bucket_view:
+                # The second batch contributes zero gradient but equal weight.
+                zeros = torch.zeros_like(inputs)
+                runner.train_step((zeros, zeros) if runner.pipeline_has_first_stage else None)
+            # Two scalar layers with equal weights. Each gradient is
+            # 2 * w**3 * mean(x**2), with replica inputs 1 and 2.
+            expected -= 0.5 * expected**3 / runner.accum_steps
+            assert next(runner.model.parameters()).item() == pytest.approx(expected)
+    finally:
+        runner.close()
+
+
+def _pipeline_objective_worker(rank: int, world_size: int, root: str) -> None:
+    class Runner(CpuParallelRunner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = nn.Linear(2, 2, bias=False)
+            nn.init.eye_(self.model.weight)
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+            self.criterion = nn.MSELoss()
+
+        def _get_loss_normalizer(self, data):
+            return data["weight"]
+
+    configure_distributed_env(rank, world_size)
+    runner = Runner(
+        {
+            "workspace.root": root,
+            "dist.backend": "gloo",
+            "logging.enabled": False,
+            "logging.interval": 0,
+            "accum_steps": 2,
+            **_parallel_config(pipeline=world_size, pipeline_microbatches=2),
+        }
+    )
+    try:
+        inputs = torch.ones(4, 2)
+        zeros = torch.zeros(4, 1)
+        labels = torch.tensor([[0.0], [0.0], [1.0], [1.0]])
+
+        def batch(x, y, weight):
+            return {"input": x, "target": y, "weight": weight} if rank == 0 else None
+
+        batches = [batch(inputs, zeros, 1), batch(2 * inputs, zeros, 3)]
+        runner.dataloaders["train"] = runner.dataloaders["val"] = batches
+        # The broadcast MSE counts both columns, with one weight per full batch.
+        expected = (1 + 3 * 4) / 4
+        assert runner.evaluate_epoch()["loss"] == pytest.approx(expected)
+        assert runner.train_epoch()["loss"] == pytest.approx(expected)
+        torch.testing.assert_close(runner.model.weight, torch.eye(2) - 0.1 * expected)
+
+        nn.init.eye_(runner.model.weight)
+        runner.criterion = lambda pred, y: Loss((pred / y).square().sum(), pred.numel(), active=y.any())
+        runner.dataloaders["train"] = [batch(inputs, labels, 1), batch(2 * inputs, labels, 0)]
+        assert runner.train_epoch()["loss"] == pytest.approx(1.0)
+        torch.testing.assert_close(runner.model.weight, torch.eye(2) - 0.1)
+
+        runner.criterion = lambda pred, y: Loss(pred.sum(), y.sum() - 0.5)
+        with pytest.raises(ValueError, match="finite and nonnegative"):
+            runner.train_step(batch(inputs, labels, None))
+        assert runner.train_state.global_step == 2
+    finally:
+        runner.close()
+
+
 def _pipeline_scaled_backward_worker(rank: int, world_size: int, device_type: str = "cpu") -> None:
     class PipelineRunner(ParallelRunner):
         def __init__(self, config):
@@ -1006,6 +1222,22 @@ class TestParallelRunnerParallelization:
         require_nccl_cuda(2)
         run_distributed(_fsdp_update_worker)
 
+    def test_fsdp_policies(self, runner_factory):
+        from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
+
+        runner = runner_factory(
+            {
+                **_parallel_config(shard=16),
+                "fsdp.mesh": "mesh",
+                "fsdp.mixed_precision_policy": {"param_dtype": "bf16", "reduce_dtype": "fp32"},
+                "fsdp.offload_policy": CPUOffloadPolicy(pin_memory=False),
+            },
+            runner_type=TinyParallelRunner,
+        )
+        kwargs = runner.fsdp_kwargs()
+        assert kwargs["mp_policy"] == MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+        assert kwargs["offload_policy"] == CPUOffloadPolicy(pin_memory=False)
+
     def test_fsdp_rejects_unmatched_target_modules(self) -> None:
         class FsdpPolicyRunner(TinyParallelRunner):
             def _check_fsdp_prerequisites(self) -> None:
@@ -1496,6 +1728,26 @@ class TestParallelRunnerPipelineBinding:
 
 
 class TestParallelRunnerRuntimeBehavior:
+
+    @pytest.mark.parametrize(("compiled", "bucket_view"), [(False, False), (True, False), (False, True)])
+    def test_pipeline_replicas(self, tmp_path, compiled, bucket_view):
+        require_gloo()
+        run_distributed(_pipeline_replica_worker, world_size=4, worker_args=(str(tmp_path), compiled, bucket_view))
+
+    def test_pipeline_objective(self, tmp_path) -> None:
+        require_gloo()
+        run_distributed(_pipeline_objective_worker, worker_args=(str(tmp_path),))
+
+    def test_pipeline_inference_limit(self, tmp_path) -> None:
+        require_gloo()
+        run_distributed(_pipeline_infer_worker, worker_args=(str(tmp_path),))
+
+    @pytest.mark.parametrize(
+        ("shift", "source"), [(0, "map"), (1, "map"), (1, "manual"), (1, "stream"), (1, "unsized"), (1, "mixed")]
+    )
+    def test_pipeline_pairs(self, tmp_path, shift, source) -> None:
+        require_gloo()
+        run_distributed(_pipeline_pairs_worker, worker_args=(str(tmp_path), shift, source))
 
     @pytest.mark.parametrize("device_type", ["cpu", "cuda"])
     def test_pipeline_scaler_resume(self, device_type) -> None:

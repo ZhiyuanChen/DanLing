@@ -26,8 +26,9 @@ from typing import Any
 class StepProxyLoader:
     """Proxy loader that preserves step count while yielding placeholder batches."""
 
-    def __init__(self, loader: Any) -> None:
+    def __init__(self, loader: Any, *, save_loader_state: bool = True) -> None:
         self._loader = loader
+        self._save_loader_state = save_loader_state
         self.batch_sampler = getattr(loader, "batch_sampler", None)
         self.sampler = getattr(loader, "sampler", None)
         self._position = 0
@@ -46,7 +47,7 @@ class StepProxyLoader:
         self._exhausted = True
 
     def state_dict(self):
-        state_dict_fn = getattr(self._loader, "state_dict", None)
+        state_dict_fn = getattr(self._loader, "state_dict", None) if self._save_loader_state else None
         return {
             "loader": state_dict_fn() if callable(state_dict_fn) else None,
             "position": self._position,

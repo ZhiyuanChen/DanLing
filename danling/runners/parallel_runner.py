@@ -19,33 +19,31 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from functools import partial
+from itertools import repeat
 from typing import Any, Iterator
 from warnings import warn
+from weakref import WeakSet
 
 import torch
 from lazy_imports import try_import
 from torch import distributed as dist
 from torch import nn, utils
-from tqdm import tqdm
+from torchdata.stateful_dataloader import StatefulDataLoader
 
-from danling.data import DataLoaderDict, StepProxyLoader
+from danling.data import DataLoaderDict, StepProxyLoader, to_device
 
 from .checkpoints import TorchDistributedCheckpointManager
 from .config import RunnerConfig
-from .fsdp import (
-    build_fsdp2_kwargs,
-    build_mixed_precision_policy,
-    build_offload_policy,
-    normalize_reshard_after_forward,
-)
+from .fsdp import build_fsdp2_kwargs, normalize_policy_dtype, normalize_reshard_after_forward
+from .loss import LossBatch
 from .topology import ParallelContext, ParallelTopology
-from .torch_runner import TorchRunner, _local_reduction_tensor
-from .utils import RunnerMode
+from .torch_runner import TorchRunner, _IndexedBatch, _local_reduction_tensor
 
 with try_import() as dcp:
     from torch.distributed.checkpoint.state_dict import StateDictOptions
@@ -54,6 +52,17 @@ with try_import() as dcp:
 with try_import() as pipeline:
     from torch.distributed.pipelining import PipelineStage
     from torch.distributed.pipelining.schedules import PipelineScheduleMulti, get_schedule_class
+
+    class _DDPPipelineStage(PipelineStage):
+        """Keep the metadata forward out of DDP's parameter reduction."""
+
+        def _compute_outputs(self, *args, module, **kwargs):
+            # Metadata inference differentiates only the stage inputs. Arming
+            # the parameter reducer here leaves it waiting for a backward
+            # that will never run. The schedule owns real microbatch sync.
+            with module.no_sync():
+                return super()._compute_outputs(*args, module=module, **kwargs)
+
 
 with try_import() as parallel_fsdp:
     from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, fully_shard
@@ -72,6 +81,49 @@ with try_import() as activation_checkpoint:
     )
 
 
+class _PipelineStreamLoader:
+    """Keep stream readers and idle stages aligned, including worker-local tails."""
+
+    def __init__(self, runner: ParallelRunner, loader: Any) -> None:
+        self._runner = runner
+        self._loader = loader
+
+    def __getattr__(self, name):
+        return getattr(self._loader, name)
+
+    def __len__(self):
+        return len(self._loader)
+
+    def __iter__(self):
+        source = iter(self._loader) if self._runner.pipeline_has_first_stage else None
+        yield from self.batches(self._runner, source)
+
+    @staticmethod
+    def batches(runner: ParallelRunner, source: Iterator | None):
+        eof = object()
+        status = torch.empty(3, dtype=torch.uint8, device=runner.all_reduce_device())
+        while True:
+            batch = next(source, eof) if source is not None else None
+            # A manually supplied last-stage stream can own the targets.
+            # All stages must agree on EOF before sending any supervision.
+            status.zero_()
+            if source is not None:
+                status[int(batch is eof)] = 1
+                status[2] = isinstance(batch, _IndexedBatch) and not batch.indices
+            dist.all_reduce(status, op=dist.ReduceOp.MAX, group=runner.pipeline_group)
+            ready, exhausted, padding = status.tolist()
+            if ready and exhausted:
+                raise ValueError("pipeline input and target streams have different lengths")
+            if exhausted:
+                return
+            yield _IndexedBatch(batch, []) if padding and source is None else batch
+
+    def state_dict(self):
+        # Only the producer owns a cursor. Snapshotting an idle loader can
+        # itself start worker prefetch on the other stages.
+        return self._loader.state_dict() if self._runner.pipeline_has_first_stage else None
+
+
 class _ParallelDataLoaderDict(DataLoaderDict):
     def __init__(self, runner: ParallelRunner) -> None:
         super().__init__()
@@ -85,10 +137,22 @@ class _ParallelDataLoaderDict(DataLoaderDict):
 
     def __getitem__(self, key):
         loader = super().__getitem__(key)
-        if self._runner._use_step_only_loader() and not isinstance(loader, StepProxyLoader):
+        if (
+            self._runner.pipeline_schedule is not None
+            and self._runner.pipeline_group is not None
+            and type(loader) is StatefulDataLoader
+            and loader in self._runner._managed_loaders
+            and isinstance(loader.dataset, utils.data.IterableDataset)
+        ):
+            return _PipelineStreamLoader(self._runner, loader)
+        if self._runner._use_step_only_loader(loader) and not isinstance(loader, StepProxyLoader):
             entry = self._step_proxies.get(key)
             if entry is None or entry[0] is not loader:
-                entry = (loader, StepProxyLoader(loader))
+                # StatefulDataLoader.state_dict() starts worker prefetch even
+                # before iteration. Keep the loader's length (its sampler
+                # may be infinite), but persist only the placeholder cursor.
+                prefetch = isinstance(loader, utils.data.DataLoader) and loader.num_workers > 0
+                entry = (loader, StepProxyLoader(loader, save_loader_state=not prefetch))
                 self._step_proxies[key] = entry
             return entry[1]
         return loader
@@ -128,11 +192,19 @@ class ParallelRunner(TorchRunner):
         pipeline_schedule: Optional PyTorch pipeline schedule.
         pipeline_has_first_stage: Whether this rank owns pipeline input.
         pipeline_has_last_stage: Whether this rank owns pipeline target/loss.
+
+    For runner-built loaders, only the first pipeline stage reads the dataset.
+    It sends the paired target and loss metadata to the last stage, so random
+    transforms and collation run once per pipeline group. Other ranks iterate
+    step placeholders. A manually supplied loader or step can still provide a
+    separate last-stage target when the first stage supplies inputs alone.
     """
 
     topology: ParallelTopology
     parallel: ParallelContext
     pipeline_schedule: Any | None = None
+    _supervised_schedule: Any | None = None
+    _inference_schedule: Any | None = None
     pipeline_has_first_stage: bool = True
     pipeline_has_last_stage: bool = True
 
@@ -170,6 +242,7 @@ class ParallelRunner(TorchRunner):
             config["ckpt"]["backend"] = "dcp"
         super().__init__(config)
         self.dataloaders = _ParallelDataLoaderDict(self)
+        self._managed_loaders: WeakSet[StatefulDataLoader] = WeakSet()
 
     @property
     def fsdp_enabled(self) -> bool:
@@ -228,32 +301,19 @@ class ParallelRunner(TorchRunner):
         **Side effects:** none. Override this only for non-standard axis/domain
         layouts; normal users should configure `config.parallel.axes`.
         """
-        axes = {
-            "replicate": int(self.config.parallel.axes.replicate),
-            "shard": int(self.config.parallel.axes.shard),
-            "context": int(self.config.parallel.axes.context),
-            "pipeline": int(self.config.parallel.axes.pipeline),
-            "tensor": int(self.config.parallel.axes.tensor),
-            "expert": int(self.config.parallel.axes.expert),
-            "expert_tensor": int(self.config.parallel.axes.expert_tensor),
-        }
+        # Mesh order must be independent of the input config's key order.
+        axis_names = ("replicate", "shard", "context", "pipeline", "tensor", "expert", "expert_tensor")
         return ParallelTopology(
             world_size=self.world_size,
             rank=self.rank,
-            axes=axes,
+            axes={axis: self.config.parallel.axes[axis] for axis in axis_names},
             domains={
                 "data": ("replicate", "shard"),
                 "batch": ("replicate", "shard"),
                 "loss": ("replicate", "shard", "context"),
-                "optimizer": tuple(axes),
+                "optimizer": axis_names,
                 "fsdp": ("replicate", "shard", "context"),
-                "context": ("context",),
-                "pipeline": ("pipeline",),
-                "tensor": ("tensor",),
-                "expert": ("expert",),
-                "expert_tensor": ("expert_tensor",),
             },
-            label="parallel topology",
         )
 
     def _reset_model_parallel_groups(self) -> None:
@@ -384,7 +444,7 @@ class ParallelRunner(TorchRunner):
         """
         if self.fsdp_enabled:
             self._check_fsdp_prerequisites()
-        self._maybe_init_pipeline_schedule_from_single_part()
+        build_schedule = self._partition_pipeline_model()
         parts = self._prepare_local_model_parts()
         if self.fp8_enabled:
             self.apply_fp8_module_policy_to_model_parts()
@@ -410,12 +470,29 @@ class ParallelRunner(TorchRunner):
 
         self.model_parts = wrapped
         self.model = wrapped[0]
-        self.bind_pipeline_modules(self.model_parts)
+        if build_schedule:
+            self.pipeline_schedule = self.build_pipeline_schedule(wrapped[0] if len(wrapped) == 1 else wrapped)
+        else:
+            self.bind_pipeline_modules(wrapped)
 
         if self.fsdp_enabled:
             self._apply_fault_tolerance_all_reduce_hook()
         if self.ema is not None:
             self.ema = self.ema.to(self.device)
+
+    def compile_model(self, model: nn.Module) -> nn.Module:
+        """Keep DDP visible to the pipeline schedule that owns gradient reduction."""
+        if (
+            self.pipeline_degree > 1
+            and self.compiler.enabled
+            and isinstance(model, nn.parallel.DistributedDataParallel)
+        ):
+            if self.config.compile.regions:
+                super().compile_model(model.module)
+            else:
+                self.compiler.compile_modules((model.module,))
+            return model
+        return super().compile_model(model)
 
     def _check_fsdp_prerequisites(self) -> None:
         if fully_shard is None or FSDPModule is None:
@@ -423,28 +500,18 @@ class ParallelRunner(TorchRunner):
         if not torch.cuda.is_available():
             raise RuntimeError("ParallelRunner FSDP requires CUDA when WORLD_SIZE > 1")
 
-    def setup_grad_scaler(self) -> None:
-        self.grad_scaler = None
-        precision = self._normalized_precision_name(self.precision)
-        if precision not in {"fp16", "float16", "half"}:
-            return
-        if not self.runner_owns_grad_scaling():
-            return
-        if self.fp8_enabled:
-            raise ValueError("precision='fp16' cannot be combined with FP8 autocast")
-        if self.device.type != "cuda":
-            raise ValueError("runner-owned fp16 precision requires a CUDA device; use bf16 or a backend-owned scaler")
-        if self.fsdp_enabled:
-            parallel_fsdp.check()
-            if ShardedGradScaler is None:
-                raise RuntimeError("ParallelRunner FSDP fp16 requires torch.distributed.fsdp.ShardedGradScaler")
-            self.grad_scaler = ShardedGradScaler()
-            return
-        self.grad_scaler = torch.amp.GradScaler(device=self.device.type)
+    def _make_grad_scaler(self):
+        if not self.fsdp_enabled:
+            return super()._make_grad_scaler()
+        parallel_fsdp.check()
+        if ShardedGradScaler is None:
+            raise RuntimeError("ParallelRunner FSDP fp16 requires torch.distributed.fsdp.ShardedGradScaler")
+        return ShardedGradScaler()
 
-    def _maybe_init_pipeline_schedule_from_single_part(self) -> None:
+    def _partition_pipeline_model(self) -> bool:
+        """Partition before wrapping. Native stages must be built from the final modules."""
         if self.pipeline_schedule is not None or self.pipeline_degree <= 1 or self.pipeline_group is None:
-            return
+            return False
         if self.model_parts and len(self.model_parts) != 1:
             raise ValueError(
                 "cannot auto-materialize pipeline from multiple local model_parts; "
@@ -454,13 +521,12 @@ class ParallelRunner(TorchRunner):
         if stage_model is None:
             raise ValueError("cannot materialize pipeline: model is not initialized")
         stage_models = self.build_pipeline_model_parts(stage_model)
-        schedule_input: nn.Module | Sequence[nn.Module] = stage_models[0] if len(stage_models) == 1 else stage_models
-        self.pipeline_schedule = self.build_pipeline_schedule(schedule_input)
         self.model_parts = stage_models
         self.model = stage_models[0]
         stage_indices = self.pipeline_stage_indices()
         self.pipeline_has_first_stage = 0 in stage_indices
         self.pipeline_has_last_stage = self._pipeline_num_stages() - 1 in stage_indices
+        return True
 
     def _pipeline_num_stages(self) -> int:
         pipeline_partitions = self.config.parallel.get("pipeline_partitions")
@@ -489,11 +555,7 @@ class ParallelRunner(TorchRunner):
                 f"({self.pipeline_degree}), got {num_stages}"
             )
 
-        stages_per_rank = num_stages // self.pipeline_degree
-        if stages_per_rank == 1:
-            return (self.pipeline_rank,)
-
-        return tuple(self.pipeline_rank + offset * self.pipeline_degree for offset in range(stages_per_rank))
+        return tuple(range(self.pipeline_rank, num_stages, self.pipeline_degree))
 
     def build_pipeline_model_part(self, model: nn.Module) -> nn.Module:
         """
@@ -612,19 +674,7 @@ class ParallelRunner(TorchRunner):
         )
 
     def _prepare_local_model_parts(self) -> list[nn.Module]:
-        if self.pipeline_schedule is None:
-            if self.model is None:
-                if self.model_parts:
-                    self.model = self.model_parts[0]
-                else:
-                    raise ValueError("cannot materialize parallel model: model is not initialized")
-            parts: list[nn.Module] = [self.model]
-        else:
-            if not self.model_parts:
-                if self.model is None:
-                    raise ValueError("cannot materialize pipeline: model_parts are not initialized")
-                self.model_parts = [self.model]
-            parts = list(self.model_parts)
+        parts = self.model_parts if self.pipeline_schedule is not None or self.pipeline_degree > 1 else [self.model]
         parts = [
             (
                 part
@@ -727,18 +777,24 @@ class ParallelRunner(TorchRunner):
         return self.device_mesh["shard"]
 
     def build_mixed_precision_policy(self) -> object | None:
-        return build_mixed_precision_policy(
-            policy=self.config.fsdp.get("mixed_precision_policy"),
-            mixed_precision_policy_cls=MixedPrecisionPolicy,
-            label="fsdp.mixed_precision_policy",
-        )
+        policy = self.config.fsdp.get("mixed_precision_policy")
+        if policy is None or isinstance(policy, MixedPrecisionPolicy):
+            return policy
+        if not isinstance(policy, Mapping):
+            raise ValueError("fsdp.mixed_precision_policy must be a mapping or MixedPrecisionPolicy instance")
+        kwargs = dict(policy)
+        for key in ("param_dtype", "reduce_dtype", "output_dtype"):
+            if key in kwargs:
+                kwargs[key] = normalize_policy_dtype(kwargs[key])
+        return MixedPrecisionPolicy(**kwargs)
 
     def build_offload_policy(self) -> object | None:
-        return build_offload_policy(
-            policy=self.config.fsdp.get("offload_policy"),
-            cpu_offload_policy_cls=CPUOffloadPolicy,
-            label="fsdp.offload_policy",
-        )
+        policy = self.config.fsdp.get("offload_policy")
+        if policy is None or isinstance(policy, CPUOffloadPolicy):
+            return policy
+        if not isinstance(policy, Mapping):
+            raise ValueError("fsdp.offload_policy must be a mapping or CPUOffloadPolicy instance")
+        return CPUOffloadPolicy(**policy)
 
     def model_init_device(self, model: nn.Module) -> torch.device:
         if (
@@ -755,22 +811,6 @@ class ParallelRunner(TorchRunner):
             mesh=self.fsdp_mesh(),
             mixed_precision_policy=self.build_mixed_precision_policy(),
             offload_policy=self.build_offload_policy(),
-            config_name="fsdp",
-            supported_keys={
-                "enabled",
-                "module_classes",
-                "mesh",
-                "reshard_after_forward",
-                "root_reshard_after_forward",
-                "shard_placement_fn",
-                "mixed_precision_policy",
-                "offload_policy",
-                "ignored_params",
-            },
-            support_hint=(
-                "mesh/module_classes/reshard_after_forward/"
-                "root_reshard_after_forward/shard_placement_fn/mixed_precision_policy/offload_policy"
-            ),
             pipeline_enabled=self.pipeline_degree > 1,
         )
 
@@ -800,28 +840,25 @@ class ParallelRunner(TorchRunner):
             classes = ", ".join(str(module_class) for module_class in module_classes)
             raise ValueError(f"fsdp.module_classes matched no modules in {type(model).__qualname__}: {classes}")
 
-        kwargs = dict(fsdp_kwargs)
-        wrapped: list[nn.Module] = []
         for module in matches:
-            fully_shard(module, **kwargs)
-            wrapped.append(module)
-        return tuple(wrapped)
+            fully_shard(module, **fsdp_kwargs)
+        return matches
 
     @staticmethod
     def fsdp_modules(model: nn.Module, module_classes: Sequence[str]) -> tuple[nn.Module, ...]:
         """Return matching child modules in child-before-parent FSDP order."""
 
         class_names = {str(module_class) for module_class in module_classes}
-        matches: list[tuple[int, int, nn.Module]] = []
-        for index, (name, module) in enumerate(model.named_modules()):
+        matches: list[tuple[int, nn.Module]] = []
+        for name, module in model.named_modules():
             if not name:
                 continue
             module_type = type(module)
             qualified_name = f"{module_type.__module__}.{module_type.__qualname__}"
             if module_type.__name__ in class_names or qualified_name in class_names:
-                matches.append((name.count("."), index, module))
-        matches.sort(key=lambda item: (-item[0], item[1]))
-        return tuple(module for _depth, _index, module in matches)
+                matches.append((name.count("."), module))
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return tuple(module for _depth, module in matches)
 
     def apply_activation_checkpointing(self, model: nn.Module) -> nn.Module:
         """
@@ -948,22 +985,19 @@ class ParallelRunner(TorchRunner):
             if hasattr(stage, "module"):
                 stage.module = module
 
-    def iter_optimizer_parameters(self) -> Iterator[nn.Parameter]:
-        parts: list[nn.Module] = list(self.model_parts or [])
-        if not parts and self.model is not None:
-            parts = [self.model]
-        if not parts:
-            return
-        yield from self._iter_unique_parameters(parts)
-
     def iter_optimizer_named_parameters(self) -> Iterator[tuple[str, nn.Parameter]]:
-        parts: list[nn.Module] = list(self.model_parts or [])
-        if not parts and self.model is not None:
-            parts = [self.model]
-        if not parts:
+        if not self.model_parts:
+            yield from super().iter_optimizer_named_parameters()
             return
-        prefixes = ("",) if len(parts) == 1 else tuple(f"part{index}." for index in range(len(parts)))
-        yield from self._iter_unique_named_parameters(parts, prefixes)
+        # named_parameters deduplicates within a part. Tied weights can also
+        # appear in more than one local pipeline part.
+        seen = set()
+        for index, part in enumerate(self.model_parts):
+            prefix = f"part{index}" if len(self.model_parts) > 1 else ""
+            for name, parameter in part.named_parameters(prefix=prefix):
+                if id(parameter) not in seen:
+                    seen.add(id(parameter))
+                    yield name, parameter
 
     def _train_no_sync_targets(self) -> tuple[nn.Module, ...]:
         fsdp_parts: list[nn.Module] = [
@@ -1046,6 +1080,23 @@ class ParallelRunner(TorchRunner):
             )
         return microbatches
 
+    def _observe_scalar_step(self) -> bool:
+        return type(self).train_step is not ParallelRunner.train_step
+
+    @contextmanager
+    def _loss_batch(self, data: Any) -> Iterator[LossBatch]:
+        if self.pipeline_schedule is None:
+            with super()._loss_batch(data) as batch:
+                yield batch
+        else:
+            # Only the stage owning the target can interpret batch metadata.
+            # Other stages may have nothing but a step placeholder.
+            self._current_batch = LossBatch(None)
+            try:
+                yield self._current_batch
+            finally:
+                self._current_batch = None
+
     def _pipeline_loss(self, pred: Any, target: Any) -> torch.Tensor:
         terms = self.compute_loss(pred, target)
         if terms is None:
@@ -1053,72 +1104,101 @@ class ParallelRunner(TorchRunner):
         if self._pipeline_loss_weighting is None:
             return terms.value()
 
-        # Schedules can invoke this callback for metadata inference too. Defer
-        # reading scalar tensors until the real microbatch count is known.
-        denominator, active = terms.denominator, terms.active
+        numerator, denominator, active = terms
+        weight = self._pipeline_batch_normalizer
         if isinstance(denominator, torch.Tensor):
             denominator = denominator.detach()
-        numerator = terms.numerator
-        if isinstance(active, torch.Tensor):
-            active = active.detach()
-            numerator = torch.where(active, numerator, 0.0)
-        self._pipeline_weights.append((denominator, active))
-        weight = self._pipeline_batch_normalizer
-        if weight == 0 or active is False:
+        # Do not run a discarded criterion's VJP. A zero upstream derivative
+        # still produces NaNs through e.g. division by a zero mask count.
+        enabled = weight != 0 and bool(active)
+        self._pipeline_weights.append((denominator, enabled))
+        if not enabled:
             if not isinstance(pred, torch.Tensor):
-                raise TypeError("zero-normalizer pipeline losses require a tensor prediction")
-            numerator = pred.real.nan_to_num().sum() * 0
-        elif weight is not None and denominator is not None:
-            natural = self._pipeline_target_normalizer
-            if natural is not None:
-                numerator = numerator * (weight / (natural or 1.0))
-            else:
-                # A plain custom mean represents one microbatch. A custom
-                # normalizer can specify how much each such mean contributes.
-                if isinstance(denominator, torch.Tensor) or denominator != 1:
-                    raise ValueError("weighting a dynamic pipeline mean requires a known full-batch denominator")
-                chunk = self._get_loss_normalizer({"target": target})
-                if chunk is None:
-                    numerator = numerator * (weight / self._resolve_pipeline_microbatches())
-                else:
-                    numerator = numerator * (chunk * weight / (self._pipeline_custom_normalizer or 1.0))
+                raise TypeError("inactive pipeline losses require a tensor prediction")
+            numerator = pred.real.reshape(-1)[:0].sum()
+        elif denominator is not None and self._pipeline_prescale != 1:
+            numerator = numerator * self._pipeline_prescale
         if self._pipeline_loss_weighting == "train" and self.grad_scaler is not None:
             return self.grad_scaler.scale(numerator)
         return numerator
 
-    def _prepare_pipeline_loss_normalization(self, data: Any, target: Any) -> None:
-        self._pipeline_weights: list[tuple[torch.Tensor | float | None, torch.Tensor | bool]] = []
+    def _prepare_pipeline_loss_normalization(self, weight: float | None, target: Any) -> None:
+        self._pipeline_weights: list[tuple[torch.Tensor | float | None, bool]] = []
         self._pipeline_loss_reduction = "mean"
-        if not self.pipeline_has_last_stage:
-            return
-        self._pipeline_batch_normalizer = self._get_loss_normalizer(data)
-        if self._pipeline_batch_normalizer is not None:
-            self._pipeline_target_normalizer = self._tensor_loss_normalizer(target)
-            if self._pipeline_target_normalizer is None:
-                self._pipeline_custom_normalizer = self._get_loss_normalizer({"target": target})
+        self._pipeline_batch_normalizer = weight
+        self._pipeline_prescale = 1.0
+        if weight and self._pipeline_loss_weighting == "train" and self._loss_normalizer_sync_divisor() > 1:
+            # Native DDP/FSDP stages reduce gradients inside schedule.step().
+            # Apply the known part of a replica-specific weight before that
+            # reduction. The actual contributions determine the final scale.
+            self._pipeline_prescale = weight / (self._tensor_loss_normalizer(target) or 1.0)
 
-    def _finish_pipeline_loss_normalization(self, losses: list[torch.Tensor]) -> None:
-        if not self.pipeline_has_last_stage or not losses:
-            return
-        # Ignore leading metadata probes. Each real loss contributes the
-        # denominator produced alongside its own differentiable numerator.
-        chunks = self._pipeline_weights[-len(losses) :]
+    def _finish_pipeline_loss_normalization(self, losses: list[torch.Tensor]) -> float:
+        # Schedules also invoke loss_fn for metadata inference. Only the last
+        # len(losses) callbacks belong to this batch.
+        chunks = self._pipeline_weights[-len(losses) :] if losses else []
         self._pipeline_weights.clear()
-        normalizer = self._pipeline_batch_normalizer
-        enabled = [denominator for denominator, flag in chunks if bool(flag)]
-        active = (bool(enabled) or not chunks) and normalizer != 0
-        if normalizer is None and chunks:
-            summed = chunks[0][0] is None
-            if any((denominator is None) != summed for denominator, _ in chunks):
-                raise ValueError("pipeline loss reduction changed between microbatches")
-            if not summed:
-                normalizer = sum(float(denominator) for denominator in enabled if denominator is not None)
-        if normalizer is not None and not active:
-            normalizer = 0.0
-        self._pipeline_loss_reduction = "sum" if normalizer is None else "mean"
-        self._pipeline_loss_divisor_local = float(active) if normalizer is None else normalizer
-        if self._pipeline_loss_weighting == "train":
-            self._record_loss_weight(normalizer, active=active)
+        weight = self._pipeline_batch_normalizer
+        present = self.pipeline_has_last_stage and bool(losses)
+        active = present and (not chunks or any(flag for _, flag in chunks)) and weight != 0
+        summed = active and (not chunks or any(count is None and flag for count, flag in chunks))
+        mean = active and any(count is not None and flag for count, flag in chunks)
+        invalid = weight is not None and (not math.isfinite(weight) or weight < 0)
+        natural = 0.0
+        for count, flag in chunks:
+            if count is not None:
+                value = float(count)
+                invalid |= not math.isfinite(value) or value < 0
+                if flag:
+                    natural += value
+        invalid |= not math.isfinite(natural)
+        divisor = natural if mean else float(active)
+        scale = 1.0
+        if weight is not None and active and not invalid:
+            if mean:
+                scale = weight / (natural or 1.0) / self._pipeline_prescale
+            if summed and not mean:
+                summed, mean = False, True
+            divisor = weight
+        default_sum = present and weight is None and all(count is None for count, _ in chunks)
+
+        if self.pipeline_group is not None and self.pipeline_degree > 1 and dist.is_initialized():
+            coordinates = dict(self.topology.ranks)
+            coordinates["pipeline"] = self.pipeline_degree - 1
+            source_rank = self.topology.rank_from_coordinates(coordinates)
+            payload = torch.tensor(
+                (present, active, invalid, summed, mean, default_sum, divisor, scale),
+                dtype=torch.float64,
+                device=self.all_reduce_device(),
+            )
+            dist.broadcast(payload, src=source_rank, group=self.pipeline_group)
+            present, active, invalid, summed, mean, default_sum, divisor, scale = payload.tolist()
+
+        training = self._pipeline_loss_weighting == "train"
+        if self._loss_normalizer_sync_divisor() > 1:
+            # A rank-specific correction after the native reducer has run
+            # would silently give different updates to replicated parameters.
+            vote = torch.tensor(
+                (invalid, mean, summed, default_sum, scale if active else 0, -scale if active else -math.inf),
+                device=self.all_reduce_device(),
+                dtype=torch.float64,
+            )
+            self.all_reduce(vote, domain="loss", op=dist.ReduceOp.MAX)
+            invalid, mean, summed, default_sum, high, low = vote.tolist()
+            if training and (mean or summed) and not invalid:
+                if not math.isclose(high, -low, rel_tol=1e-12):
+                    raise ValueError("cannot rescale reduced pipeline gradients differently across replicas")
+                scale = high
+        if invalid:
+            raise ValueError("loss normalizer must be finite and nonnegative")
+        if mean and summed:
+            raise ValueError("pipeline loss reduction changed between microbatches or replicas")
+        self._pipeline_loss_reduction = "sum" if summed or (not mean and default_sum) else "mean"
+        self._pipeline_loss_divisor_local = divisor
+        if training and present:
+            mode = "sum" if summed else "weighted" if mean else None
+            self._record_loss_weight(None if summed else divisor, active=bool(active), mode=mode)
+        return scale
 
     def _loss_for_reporting(self, loss: torch.Tensor | None, normalizer: float | None, data: Any):
         if self.pipeline_schedule is not None:
@@ -1168,18 +1248,24 @@ class ParallelRunner(TorchRunner):
             ValueError: pipeline microbatch count cannot be inferred or is
                 inconsistent with batch size.
 
-        **Side effects:** none beyond schedule construction. The caller binds
-        the schedule modules after compile/FSDP wrapping.
+        **Side effects:** constructs stages from the materialized local parts
+        after compile/FSDP wrapping.
 
         !!! danger "Do not"
             - Set `scale_grads=True`; DanLing owns gradient/loss scaling.
             - Build the optimizer here.
         """
+        loss_fn = self._pipeline_loss if self.has_objective else None
+        schedule = self._build_pipeline_schedule(stage_model, loss_fn=loss_fn)
+        self._supervised_schedule = schedule if loss_fn is not None else None
+        self._inference_schedule = None
+        return schedule
+
+    def _build_pipeline_schedule(self, stage_model: nn.Module | Sequence[nn.Module], *, loss_fn) -> Any:
         pipeline.check()
         schedule_name = str(self.config.parallel.get("pipeline_schedule", "1F1B")).strip() or "1F1B"
         n_microbatches = self._resolve_pipeline_microbatches()
         schedule_class = get_schedule_class(schedule_name)
-        loss_fn = self._pipeline_loss if self.has_objective else None
         stage_models = [stage_model] if isinstance(stage_model, nn.Module) else list(stage_model)
         num_stages = self._pipeline_num_stages()
         stage_indices = self.pipeline_stage_indices(num_stages)
@@ -1189,7 +1275,7 @@ class ParallelRunner(TorchRunner):
                 f"{len(stage_models)} != {len(stage_indices)}"
             )
         stages = [
-            PipelineStage(
+            (_DDPPipelineStage if isinstance(module, nn.parallel.DistributedDataParallel) else PipelineStage)(
                 module,
                 stage_index=stage_index,
                 num_stages=num_stages,
@@ -1202,20 +1288,14 @@ class ParallelRunner(TorchRunner):
         # Default to non-interleaved 1F1B for pipeline schedules until
         # pytorch/pytorch#164756 is addressed upstream, then we can migrate the
         # default to Interleaved1F1B.
-        if issubclass(schedule_class, PipelineScheduleMulti):
-            return schedule_class(
-                stages,
-                n_microbatches=n_microbatches,
-                loss_fn=loss_fn,
-                scale_grads=False,
-            )
-        if len(stages) != 1:
+        multi_stage = issubclass(schedule_class, PipelineScheduleMulti)
+        if not multi_stage and len(stages) != 1:
             raise ValueError(
                 f"pipeline schedule {schedule_name!r} accepts one local stage, got {len(stages)}; "
                 "choose an interleaved/multi-stage schedule or override `build_pipeline_schedule`."
             )
         return schedule_class(
-            stages[0],
+            stages if multi_stage else stages[0],
             n_microbatches=n_microbatches,
             loss_fn=loss_fn,
             scale_grads=False,
@@ -1224,27 +1304,19 @@ class ParallelRunner(TorchRunner):
     def _data_parallel_info(self) -> tuple[int, int]:
         return self.data_degree, self.data_rank
 
-    def build_datasampler(self, dataset: Any, *, split: str, shuffle: bool) -> Any:
-        """
-        Build a data-parallel sampler for one split.
+    def build_dataloaders(self) -> None:
+        """Track only loaders we build, including splits added after initialization."""
+        existing = set(self.dataloaders)
+        super().build_dataloaders()
+        self._managed_loaders.update(loader for key, loader in self.dataloaders.items() if key not in existing)
 
-        **Called when:** inherited `build_dataloaders` materializes a dataset
-        split.
-
-        Args:
-            dataset: Dataset object for the split.
-            split: Split name being materialized.
-            shuffle: Whether to shuffle the split.
-
-        Returns:
-            `DistributedSampler` using topology data-parallel degree/rank,
-            adjusted by TorchFT when active.
-        """
-        num_replicas = self.data_degree
-        rank = self.data_rank
-        if self.fault_tolerance is not None:
-            num_replicas, rank = self.fault_tolerance.data_parallel_info(num_replicas, rank)
-        return utils.data.distributed.DistributedSampler(dataset, num_replicas=num_replicas, rank=rank, shuffle=shuffle)
+    def build_evaluation_dataloader(self, split: str):
+        """Preserve ownership when validation starts from a fresh loader."""
+        source = self.dataloaders.get(split)
+        loader = super().build_evaluation_dataloader(split)
+        if type(source) is StatefulDataLoader and source in self._managed_loaders:
+            self._managed_loaders.add(loader)
+        return loader
 
     def set_seed(self, seed: int | None = None, bias: int | bool | None = None) -> int:
         if bias is None:
@@ -1352,47 +1424,98 @@ class ParallelRunner(TorchRunner):
         self.all_reduce(total_tensor, domain="loss", op=dist.ReduceOp.SUM)
         return float(total_tensor.item())
 
-    def _use_step_only_loader(self) -> bool:
+    def _loop_batches(self, loader: Any):
+        if self.pipeline_schedule is None or self.pipeline_group is None:
+            return super()._loop_batches(loader)
+        # Stage-local loaders can differ. Agree on the stream protocol only
+        # when all stages open a loop, never on individual mapping lookups.
+        streaming = isinstance(getattr(loader, "dataset", None), utils.data.IterableDataset)
+        vote = torch.tensor(streaming, device=self.all_reduce_device(), dtype=torch.uint8)
+        dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=self.pipeline_group)
+        if not vote.item() or isinstance(loader, _PipelineStreamLoader):
+            return super()._loop_batches(loader)
+        source = None if isinstance(loader, StepProxyLoader) else iter(loader)
+        return _PipelineStreamLoader.batches(self, source)
+
+    def _use_step_only_loader(self, loader: Any) -> bool:
         return (
             self.pipeline_schedule is not None
             and not self.pipeline_has_first_stage
-            and not self.pipeline_has_last_stage
+            and (
+                not self.pipeline_has_last_stage
+                or (type(loader) is StatefulDataLoader and loader in self._managed_loaders)
+            )
         )
 
-    def _prepare_pipeline_batch(self, data: Any) -> tuple[Any | None, Any | None]:
+    def _pipeline_batch_weight(self, data: Any) -> float | None:
+        # The reporting stage receives supervision, not the input stage's loader batch.
+        if self._current_batch is not None and self._current_batch.weight == 0:
+            return 0.0
+        if data is None:
+            return None
+        try:
+            weight = self._get_loss_normalizer(data)
+            return None if weight is None else float(weight)
+        except ValueError:
+            # Propagate invalid metadata to the shared validation point.
+            # Raising here would strand peers in the supervision receive.
+            return math.nan
+
+    def _pipeline_supervision(self, data: Any, target: Any) -> tuple[float | None, Any]:
+        """Relay each target with the weight resolved by its owner."""
+        group = self.pipeline_group
+        if group is None or self.pipeline_has_first_stage == self.pipeline_has_last_stage:
+            return self._pipeline_batch_weight(data), target
+        device = self.all_reduce_device()
         if self.pipeline_has_first_stage:
-            if data is None:
-                raise ValueError("cannot run pipeline stage: first stage requires dataloader inputs")
-            data = self.to_device(data)
-            if isinstance(data, Mapping):
-                inputs = data["input"]
-                target = data.get("target")
-            elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-                inputs = data[0]
-                target = data[1] if len(data) > 1 else None
+            last = self.pipeline_degree - 1
+            weight = self._pipeline_batch_weight(data) if target is not None else None
+            batch: dict[str, Any] = {"loss_normalizer": weight}
+            dense = type(target) is torch.Tensor and target.layout == torch.strided
+            if dense:
+                batch["tensor"] = (target.shape, target.dtype)
             else:
-                inputs = data
-                target = None
-            if not self.pipeline_has_last_stage:
-                target = None
-            return inputs, target
-
-        if not self.pipeline_has_last_stage or data is None:
+                batch["target"] = to_device(target, torch.device("cpu"))
+            dist.send_object_list([batch], group=group, group_dst=last)
+            if dense:
+                dist.send(target.detach().to(device).contiguous(), group=group, group_dst=last)
             return None, None
-        data = self.to_device(data)
-        if isinstance(data, Mapping):
-            if "target" not in data:
-                return None, None
-            return None, data["target"]
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)) and len(data) > 1:
-            return None, data[1]
-        target = None
-        return None, target
 
-    def _pipeline_loss_value(self, losses: list[torch.Tensor]) -> torch.Tensor | None:
+        received: list[Any] = [None]
+        dist.recv_object_list(received, group=group, group_src=0)
+        batch = received[0]
+        if "tensor" in batch:
+            shape, dtype = batch.pop("tensor")
+            batch["target"] = torch.empty(shape, dtype=dtype, device=device)
+            dist.recv(batch["target"], group=group, group_src=0)
+        if batch["target"] is None:
+            return self._pipeline_batch_weight(data), target
+        return batch["loss_normalizer"], batch["target"]
+
+    def _prepare_pipeline_batch(self, data: Any, *, supervised: bool = True) -> tuple[Any | None, Any | None]:
+        if self.pipeline_has_first_stage and data is None:
+            raise ValueError("cannot run pipeline stage: first stage requires dataloader inputs")
+        if isinstance(data, Mapping):
+            inputs = data["input"] if self.pipeline_has_first_stage else None
+            target = data.get("target")
+        elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
+            inputs = data[0] if self.pipeline_has_first_stage else None
+            target = data[1] if len(data) > 1 else None
+        else:
+            inputs = data if self.pipeline_has_first_stage else None
+            target = None
+        if not supervised:
+            return self.to_device(inputs), None
+
+        weight, target = self._pipeline_supervision(data, target)
+        target = self.to_device(target) if self.pipeline_has_last_stage else None
+        self._prepare_pipeline_loss_normalization(weight, target)
+        return self.to_device(inputs), target
+
+    def _pipeline_loss_value(self, losses: list[torch.Tensor], scale: float) -> torch.Tensor | None:
         if not (self.pipeline_has_last_stage and losses):
             return None
-        loss = torch.stack(losses).sum()
+        loss = torch.stack(losses).sum() * scale
         if getattr(self, "_pipeline_backward_scaled", False) and self.grad_scaler is not None:
             loss = loss / self.grad_scaler.get_scale()
         if getattr(self, "_pipeline_loss_reduction", None) == "sum":
@@ -1401,30 +1524,45 @@ class ParallelRunner(TorchRunner):
             loss = loss / self._pipeline_loss_divisor_local
         return loss
 
-    def _sync_pipeline_accumulation_divisor(self, *, accumulate: bool = True) -> None:
-        if self.pipeline_degree <= 1:
-            return
-        if self.pipeline_group is None or not (dist.is_available() and dist.is_initialized()):
-            return
-
-        value = self._pipeline_loss_divisor_local if self.pipeline_has_last_stage else 0.0
-        device = self.all_reduce_device()
-        modes = (None, "weighted", "sum")
-        source_mode = self._accumulation_mode if accumulate else self._pipeline_loss_reduction
-        if source_mode == "mean":
-            source_mode = "weighted"
-        mode = modes.index(source_mode) if self.pipeline_has_last_stage else 0
-        payload = torch.tensor((value, mode), dtype=torch.float64, device=device)
-        coordinates = dict(self.topology.ranks)
-        coordinates["pipeline"] = self.pipeline_degree - 1
-        source_rank = self.topology.rank_from_coordinates(coordinates)
-        dist.broadcast(payload, src=source_rank, group=self.pipeline_group)
-        if not self.pipeline_has_last_stage:
-            mode_name = modes[int(payload[1].item())]
-            self._pipeline_loss_reduction = "sum" if mode_name == "sum" else "mean"
-            if accumulate and mode_name is not None:
-                weight = float(payload[0].item())
-                self._record_loss_weight(None if mode_name == "sum" else weight, active=weight > 0)
+    def _run_pipeline_schedule(self, data: Any, *, training: bool) -> torch.Tensor | None:
+        self._pipeline_loss_weighting = "train" if training else "eval"
+        losses: list[torch.Tensor] = []
+        previous = {}
+        try:
+            inputs, target = self._prepare_pipeline_batch(data)
+            # The scale of this batch is only known after all of its
+            # microbatches. Keep earlier accumulated gradients untouched.
+            if training and self.accum_steps > 1:
+                # Clearing .grad does not release DDP's bucket. Its next
+                # reduction can overwrite views from the previous batch.
+                bucket_views = any(
+                    isinstance(part, nn.parallel.DistributedDataParallel) and part.gradient_as_bucket_view
+                    for part in self.model_parts
+                )
+                for parameter in self.iter_optimizer_parameters():
+                    if parameter.grad is None:
+                        continue
+                    previous[parameter] = parameter.grad.clone() if bucket_views else parameter.grad
+                    parameter.grad = None
+            assert self.pipeline_schedule is not None
+            run = self.pipeline_schedule.step if training else self.pipeline_schedule.eval
+            args = (inputs,) if self.pipeline_has_first_stage else ()
+            run(*args, target=target, losses=losses)
+            scale = self._finish_pipeline_loss_normalization(losses)
+            if training:
+                self._scale_optimizer_gradients(scale)
+            return self._pipeline_loss_value(losses, scale)
+        except Exception:
+            if training:
+                self._zero_optimizer_grad()
+            raise
+        finally:
+            for parameter, gradient in previous.items():
+                if parameter.grad is None:
+                    parameter.grad = gradient
+                else:
+                    parameter.grad.add_(gradient)
+            self._pipeline_loss_weighting = None
 
     @contextmanager
     def train_context(self):
@@ -1448,8 +1586,8 @@ class ParallelRunner(TorchRunner):
         **Called when:** `train_epoch`/`train_steps` consume one micro-batch.
 
         Args:
-            data: Micro-batch from the local loader. Non-first/non-last
-                pipeline stages may receive `None` through `StepProxyLoader`.
+            data: Micro-batch from the first stage. Other pipeline stages
+                may receive `None` through `StepProxyLoader`.
 
         Returns:
             `(None, loss)` for pipeline mode, where `loss` is present only on
@@ -1473,35 +1611,9 @@ class ParallelRunner(TorchRunner):
                 # Only last stages own a loss, but every optimizer must unscale
                 # incoming scaled activation gradients with initialized state.
                 self.grad_scaler.scale(torch.zeros((), device=self.device))
-            self._pipeline_loss_divisor_local = 0.0
-            self._pipeline_loss_weighting = "train"
-            inputs, target = self._prepare_pipeline_batch(data)
-            self._prepare_pipeline_loss_normalization(data, target)
-            losses: list[torch.Tensor] = []
-            targets = target if self.pipeline_has_last_stage else None
-
-            try:
-                if self.pipeline_has_first_stage:
-                    self.pipeline_schedule.step(
-                        inputs,
-                        target=targets,
-                        losses=losses,
-                    )
-                else:
-                    self.pipeline_schedule.step(
-                        target=targets,
-                        losses=losses,
-                    )
-            finally:
-                self._finish_pipeline_loss_normalization(losses)
-                self._pipeline_loss_weighting = None
-
-            loss = self._pipeline_loss_value(losses)
-
-            pred = None
-            self._sync_pipeline_accumulation_divisor()
+            loss = self._run_pipeline_schedule(data, training=True)
             self.step()
-        return pred, loss
+        return None, loss
 
     def evaluate_step(self, data: Any) -> tuple[Any, torch.Tensor | None]:
         """
@@ -1515,8 +1627,8 @@ class ParallelRunner(TorchRunner):
         micro-batch under inference mode.
 
         Args:
-            data: Micro-batch from the local loader. Non-first/non-last
-                pipeline stages may receive `None`.
+            data: Micro-batch from the first stage. Other pipeline stages
+                may receive `None`.
 
         Returns:
             `(None, loss)` for pipeline mode. Non-pipeline mode returns the
@@ -1531,32 +1643,7 @@ class ParallelRunner(TorchRunner):
 
         with self.infer_context():
             self._pipeline_backward_scaled = False
-            self._pipeline_loss_divisor_local = 0.0
-            self._pipeline_loss_weighting = "eval"
-            inputs, target = self._prepare_pipeline_batch(data)
-            self._prepare_pipeline_loss_normalization(data, target)
-            losses: list[torch.Tensor] = []
-            targets = target if self.pipeline_has_last_stage else None
-
-            try:
-                if self.pipeline_has_first_stage:
-                    self.pipeline_schedule.eval(
-                        inputs,
-                        target=targets,
-                        losses=losses,
-                    )
-                else:
-                    self.pipeline_schedule.eval(
-                        target=targets,
-                        losses=losses,
-                    )
-            finally:
-                self._finish_pipeline_loss_normalization(losses)
-                self._pipeline_loss_weighting = None
-
-            loss = self._pipeline_loss_value(losses)
-
-            self._sync_pipeline_accumulation_divisor(accumulate=False)
+            loss = self._run_pipeline_schedule(data, training=False)
         return None, loss
 
     @staticmethod
@@ -1609,78 +1696,37 @@ class ParallelRunner(TorchRunner):
             return super().infer_step(data)
 
         with self.infer_context():
-            inputs, _ = self._prepare_pipeline_batch(data)
+            inputs, _ = self._prepare_pipeline_batch(data, supervised=False)
+            schedule = self.pipeline_schedule
+            if schedule is self._supervised_schedule:
+                # PyTorch eval() disables backward but still calls the loss.
+                # Share model parameters, keeping inference buffers separate.
+                if self._inference_schedule is None:
+                    self._inference_schedule = self._build_pipeline_schedule(self.model_parts, loss_fn=None)
+                schedule = self._inference_schedule
             if self.pipeline_has_first_stage:
-                pred = self.pipeline_schedule.eval(inputs)
+                pred = schedule.eval(inputs)
             else:
-                pred = self.pipeline_schedule.eval()
+                pred = schedule.eval()
         return self._normalize_infer_output(pred)
 
-    def infer(
-        self,
-        split: str = "infer",
-        *,
-        steps: int | None = None,
-        stream: bool | None = None,
-    ) -> list[float] | Iterator[list[float]]:
-        """
-        Run inference across a pipeline-aware loader.
-
-        Non-pipeline configurations delegate to `TorchRunner.infer`. Pipeline
-        configurations consume real dataloader batches only on first-stage
-        ranks; other stages run `infer_step(None)` for the same number of
-        steps.
-
-        Args:
-            split: Inference split name.
-            steps: Optional maximum number of batches/stage ticks.
-            stream: Whether to return a per-batch iterator instead of a
-                flattened list.
-
-        Returns:
-            Flattened predictions or a streaming iterator.
-
-        Raises:
-            ValueError: `steps` is negative, or a non-first pipeline stage has
-                an unsized loader and no explicit step count.
-        """
-        if self.pipeline_schedule is None:
-            return super().infer(split=split, steps=steps, stream=stream)
-
-        self.mode = RunnerMode.infer
-        self.split = split
-        loader = self.dataloaders[split]
-
-        if steps is not None and steps < 0:
-            raise ValueError(f"invalid steps: expected a non-negative value, got {steps}")
-
-        loader_length = self._loader_length(loader)
-        if stream is None:
-            stream = steps is None and loader_length is None
-
-        if self.pipeline_has_first_stage:
-            if not stream and loader_length is None and steps is None:
-                raise ValueError("infer with stream=False requires `steps` for unsized loaders")
-            if steps is not None:
-                iterator = (self.infer_step(data) for iteration, data in enumerate(loader) if iteration < steps)
-            else:
-                iterator = (self.infer_step(data) for data in loader)
-            total = steps if steps is not None else loader_length
-        else:
-            if steps is None:
-                if loader_length is None:
+    def _iter_infer_batches(self, loader, *, steps, total, split):
+        if self.pipeline_schedule is not None:
+            if self.pipeline_group is not None:
+                # Only the input stage reads data. Relay early EOF to every stage.
+                if not isinstance(loader, _PipelineStreamLoader):
+                    loader = _PipelineStreamLoader(self, loader)
+            elif not self.pipeline_has_first_stage:
+                if total is None:
                     raise ValueError("infer for non-first pipeline stages requires `steps` for unsized loaders")
-                steps = loader_length
-            iterator = (self.infer_step(None) for _ in range(steps))
-            total = steps
+                loader = repeat(None, total)
+        return super()._iter_infer_batches(loader, steps=steps, total=total, split=split)
 
-        if stream:
-            return iterator
-
-        output: list[float] = []
-        for values in tqdm(iterator, total=total, disable=self.distributed and not self.is_main_process):
-            output.extend(values)
-        return output
+    def _gather_infer_predictions(self, loader, output, indices):
+        if self.pipeline_schedule is not None:
+            # Only output stages own predictions, which can span multiple rows per sample.
+            return output
+        return super()._gather_infer_predictions(loader, output, indices)
 
     def _export_checkpoint_metadata(self, cls: type = dict) -> Mapping[str, Any]:
         state = cls({"parallel": cls({"axes": cls(self.parallel_axes_state(dict))})})
@@ -1948,13 +1994,10 @@ class ParallelRunner(TorchRunner):
 
     @property
     def model_parallel_degree(self) -> int:
-        degree = 1
-        for axis in self.model_parallel_axes:
-            degree *= self.topology.axis_degree(axis)
-        return degree
+        return math.prod(self.topology.axis_degree(axis) for axis in self.model_parallel_axes)
 
     def parallel_axes_state(self, cls: type = dict) -> Mapping[str, int]:
-        return cls({axis: self.topology.axis_degree(axis) for axis in self.topology.axis_names})
+        return cls(self.topology.axes)
 
     @property
     def fsdp_mode(self) -> str:
