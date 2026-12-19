@@ -2611,7 +2611,8 @@ class TestPeriodicEvaluation:
         finally:
             runner.close()
 
-    def test_validation_checkpoint_history(self, tmp_path):
+    @pytest.mark.parametrize("interval", [1, 2])
+    def test_validation_checkpoint_history(self, tmp_path, interval):
         class ScoredRunner(StreamingEpochRunner):
             def evaluate_step(self, data):
                 del data
@@ -2629,7 +2630,7 @@ class TestPeriodicEvaluation:
                 "epochs": 2,
                 "evaluation.interval": 1,
                 "score.split": "val",
-                "ckpt": {"backend": "file", "interval": 2, "async_mode": "disabled"},
+                "ckpt": {"backend": "file", "interval": interval, "async_mode": "disabled"},
             }
         )
         try:
@@ -2637,7 +2638,9 @@ class TestPeriodicEvaluation:
             runner.dataloaders["val"] = [3.0]
             runner.train_epochs(["train"], ["val"])
             checkpoints = Path(runner.workspace.checkpoint_dir)
-            assert [path.name for path in checkpoints.glob("ckpt-e*.pth")] == ["ckpt-e000002.pth"]
+            assert sorted(path.name for path in checkpoints.glob("ckpt-e*.pth")) == [
+                f"ckpt-e{epoch:06d}.pth" for epoch in range(interval, 3, interval)
+            ]
             best = torch.load(checkpoints / "best.pth", weights_only=False)
             latest = torch.load(checkpoints / "latest.pth", weights_only=False)
             assert best["state"]["train"]["global_step"] == 1
@@ -2645,6 +2648,55 @@ class TestPeriodicEvaluation:
             assert latest["state"]["train"]["epoch"] == 2
         finally:
             runner.close()
+
+    @pytest.mark.parametrize("backend", ["file", "dcp"])
+    @pytest.mark.parametrize("interval", [2, 3])
+    def test_epoch_split_resume(self, runner_factory, tmp_path, backend, interval):
+        class SplitRunner(TinyTorchRunner):
+            def __init__(self, config):
+                super().__init__(config)
+                self.seen = []
+                self.interrupt = False
+                for split, values in (("a", (1, 2)), ("b", (3, 4)), ("val", (5,))):
+                    self.datasets[split] = [(torch.full((4,), n / 10), torch.zeros(2)) for n in values]
+
+            def train_step(self, data):
+                if self.interrupt and self.train_state.global_step == interval:
+                    raise SystemExit
+                self.seen.append((self.split, data[0][0, 0].item()))
+                return super().train_step(data)
+
+        def build(name):
+            return runner_factory(
+                {
+                    "device": "cpu",
+                    "seed": 42,
+                    "epochs": 1,
+                    "train_splits": ["a", "b"],
+                    "evaluation.interval": interval,
+                    "logging.interval": 0,
+                    "workspace.dir": str(tmp_path / name),
+                    "dataloader": {"batch_size": 1, "shuffle": False},
+                    "ckpt": {"backend": backend, "async_mode": "disabled"},
+                },
+                runner_type=SplitRunner,
+            )
+
+        baseline, source = build("baseline"), build("resumed")
+        source.model.load_state_dict(baseline.model.state_dict())
+        baseline.train()
+        source.interrupt = True
+        with pytest.raises(SystemExit):
+            source.train()
+        restored = build("resumed")
+        checkpoint = Path(source.workspace.checkpoint_dir) / "latest.pth" if backend == "file" else "latest"
+        restored.load_checkpoint(checkpoint)
+        restored.train()
+        assert source.seen + restored.seen == baseline.seen
+        assert restored.train_state.global_step == baseline.train_state.global_step == 4
+        for split in ("a", "b"):
+            assert restored.latest_result[split]["loss"] == baseline.latest_result[split]["loss"]
+        torch.testing.assert_close(restored.model.state_dict(), baseline.model.state_dict())
 
     def test_stochastic_validation_resume(self, tmp_path):
         class StochasticRunner(TinyTorchRunner):

@@ -549,14 +549,15 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         # Result rows and metric keys grow during training. Keep the public
         # payload readable, but store history as one item so a fresh runner's
         # empty result schema can restore all saved rows through DCP.
-        if isinstance(state.get("results"), Mapping):
-            history = BytesIO()
-            torch.save(state["results"], history)
-            state["results"] = history.getvalue()
+        for key in ("results", "epoch_results"):
+            if isinstance(state.get(key), Mapping):
+                history = BytesIO()
+                torch.save(state[key], history)
+                state[key] = history.getvalue()
         if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
             return state
         local: dict[str, Any] = {}
-        for key in ("dataloaders", "fault_tolerance"):
+        for key in ("dataloaders", "epoch_loss", "fault_tolerance"):
             if key in state:
                 local[key] = state.pop(key)
         runner_state = state.get("state")
@@ -576,12 +577,16 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         world_size = 1 if no_dist else dist.get_world_size()
         metadata = dcp.FileSystemReader(checkpoint_id).read_metadata()
         state = dict(state)
-        if "results" in metadata.state_dict_metadata:
-            state["results"] = b""
+        for key in ("results", "epoch_results"):
+            if key in metadata.state_dict_metadata:
+                state[key] = b""
+            else:
+                # Only request keys in the saved schema, including for legacy checkpoints.
+                state.pop(key, None)
+        if "epoch_loss" in metadata.state_dict_metadata:
+            state["epoch_loss"] = None
         else:
-            # Older checkpoints have no result history. Do not ask DCP to read
-            # a template key that was not part of their storage schema.
-            state.pop("results", None)
+            state.pop("epoch_loss", None)
         prefix = "rank_local."
         saved_ranks = {
             int(key[len(prefix) :])
@@ -625,11 +630,12 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         if saved_ranks and "rank_local" not in state:
             state["rank_local"] = {"0": b""}
         dcp.load(state, checkpoint_id=checkpoint_id, no_dist=no_dist)
-        if "results" in state:
-            state["results"] = torch.load(BytesIO(state["results"]), map_location="cpu", weights_only=False)
+        for key in ("results", "epoch_results"):
+            if key in state:
+                state[key] = torch.load(BytesIO(state[key]), map_location="cpu", weights_only=False)
         if saved_ranks:
             local = pickle.loads(state.pop("rank_local")[str(0 if no_dist else dist.get_rank())])
-            for key in ("dataloaders", "fault_tolerance"):
+            for key in ("dataloaders", "epoch_loss", "fault_tolerance"):
                 if key in local:
                     state[key] = local[key]
             if "rng" in local:

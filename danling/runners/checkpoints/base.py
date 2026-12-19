@@ -674,7 +674,9 @@ class CheckpointManager(ABC):
             )
         else:
             history_index = epochs
-            should_save_history = checkpoint_interval > 0 and (history_index + 1) % checkpoint_interval == 0
+            should_save_history = (
+                history_index >= 0 and checkpoint_interval > 0 and (history_index + 1) % checkpoint_interval == 0
+            )
         if not should_save_history:
             return None
 

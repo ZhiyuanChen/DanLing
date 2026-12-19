@@ -2655,7 +2655,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             result = RoundDict()
             with self._training_evaluation_splits(evaluate_splits):
                 for split in train_splits:
-                    result[split] = self.train_epoch(split)
+                    # A completed StatefulDataLoader starts a new pass on iteration.
+                    # Keep its result across mid-epoch saves instead of replaying it.
+                    if split not in self._epoch_results:
+                        self._epoch_results[split] = self.train_epoch(split)
+                    result[split] = self._epoch_results[split]
                     self.supervisor.maybe_handle_termination_signal()
             if periodic:
                 self._maybe_evaluate_during_training(evaluate_splits, force=True, checkpoint=False)
@@ -2671,6 +2675,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             print(self.format_epoch_result(result, epochs=epoch, total_epochs=total_epochs))
             self.save_result()
             self.train_state.epoch = epoch + 1
+            self._epoch_results = RoundDict()
             # Call every epoch: the manager persists periodic history on cadence and
             # publishes `best.pth` whenever the score improved this epoch.
             if periodic:
@@ -2681,7 +2686,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             if early_stop_counter > patience:
                 print("train: early-stop triggered")
                 break
-        self.save_checkpoint(last_step=True)
+        # The resume cursor points to the next epoch; history uses the completed epoch index.
+        self.save_checkpoint(epochs=self.train_state.epoch - 1, last_step=True)
         self.save_model_checkpoint()
         return self.results
 
@@ -2731,6 +2737,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         self.mode = RunnerMode.train
         self.split = split
         self.meters.reset()
+        if self._epoch_loss is not None and self._epoch_loss[0] == split:
+            _, self._loss_reporting_reduction, total, count = self._epoch_loss
+            self.meters.loss.update(total / count if count else 0.0, n=count)
         self.metrics = self.train_metrics
         if self.metrics is not None:
             self.metrics.reset()
@@ -2756,14 +2765,16 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                 self._pending_loss_reduction = None
 
             loss = self._loss_for_reporting(loss, loss_n, data)
+            if loss is not None:
+                self._update_loss_meter(loss, loss_n)
+                meter = self.meters.loss
+                self._epoch_loss = (split, self._loss_reporting_reduction, meter.sum, meter.count)
             self._train_checkpoint_ready = will_flush
             self.supervisor.mark_heartbeat_progress()
             self.supervisor.maybe_handle_termination_signal()
             current_time = self.loop_time()
             if self.scheduler is not None and hasattr(self.scheduler, "get_last_lr"):
                 self.meters.lr.update(self.scheduler.get_last_lr()[0])
-            if loss is not None:
-                self._update_loss_meter(loss, loss_n)
             telemetry.observe(iteration=iteration, data=data, current_time=current_time)
 
             if self.train_state.global_step > step_before:
@@ -2794,6 +2805,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             )
         result = self.get_epoch_result()
         telemetry.finalize_result(result, elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time)
+        self._epoch_loss = None
         return result
 
     def train_steps(
@@ -3517,6 +3529,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Snapshot replica-local resume state without gathering model/optimizer weights."""
         state = BaseRunner.state_dict(self)
         local = {"state": {"rng": state["state"]["rng"]}, "dataloaders": state["dataloaders"]}
+        if "epoch_loss" in state:
+            local["epoch_loss"] = state["epoch_loss"]
         fault_tolerance = self.fault_tolerance
         if fault_tolerance is not None and fault_tolerance.enabled:
             state_dict = getattr(fault_tolerance, "state_dict", None)

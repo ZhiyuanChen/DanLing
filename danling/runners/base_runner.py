@@ -162,6 +162,8 @@ class BaseRunner(metaclass=MetaRunner):
         self.datasets = FlatDict()
         self.dataloaders = DataLoaderDict()
         self.results = RoundDict()
+        self._epoch_results = RoundDict()
+        self._epoch_loss: tuple[str, str, float, float] | None = None
         self.meters = AverageMeters()
         self.mode = RunnerMode.train
         self._run_start_time = None
@@ -1046,7 +1048,9 @@ class BaseRunner(metaclass=MetaRunner):
         Returns:
             Mapping with `runner`, `state`, `results`, and `dataloaders` keys.
             `results` maps native row indices to complete result rows so a full
-            resume retains model-selection history.
+            resume retains model-selection history. During an epoch, `epoch_results`
+            records completed training splits and `epoch_loss` retains the
+            active split's local loss numerator and weight.
 
         **Side effects:** snapshots Python and NumPy RNG state into
         `self.rng_state` before exporting.
@@ -1068,7 +1072,14 @@ class BaseRunner(metaclass=MetaRunner):
         if cls is not dict:
             dataloader_state = cls(dataloader_state)
 
-        return cls(runner=self.config.dict(), state=state, results=self.results.dict(), dataloaders=dataloader_state)
+        payload = cls(runner=self.config.dict(), state=state, results=self.results.dict(), dataloaders=dataloader_state)
+        epoch_results = getattr(self, "_epoch_results", None)
+        if epoch_results:
+            payload["epoch_results"] = epoch_results.dict()
+        epoch_loss = getattr(self, "_epoch_loss", None)
+        if epoch_loss is not None:
+            payload["epoch_loss"] = epoch_loss
+        return payload
 
     def load_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
         """
@@ -1129,6 +1140,8 @@ class BaseRunner(metaclass=MetaRunner):
             if not isinstance(results, Mapping):
                 raise ValueError("checkpoint results must be a mapping of row indices to result rows")
             self.results = RoundDict(results)
+        self._epoch_results = RoundDict(checkpoint.get("epoch_results", {}))
+        self._epoch_loss = checkpoint.get("epoch_loss")
 
         rng_state = state_dict.get("rng")
         if isinstance(rng_state, Mapping) and "python" in rng_state and self.rng_state.python is not None:

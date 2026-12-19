@@ -222,6 +222,9 @@ Full-state checkpoints include split-keyed dataloader progress under the top-lev
 - With TorchFT enabled, each replica's local checkpoint takes precedence for its dataloader, RNG and Manager state.
 - `ParallelRunner` middle-stage proxy loaders save their placeholder cursor along with the underlying loader state.
 
+Epoch-mode checkpoints retain completed training splits and their results until
+the epoch finishes. On resume the active split continues from its loader cursor
+and includes its saved loss sum and weight in the epoch loss.
 Step-mode checkpoints retain the active split target and each split's sampler
 epoch. A graceful SIGTERM waits until the current accumulation window finishes,
 before fetching another batch, then saves and drains checkpoint I/O. A second
