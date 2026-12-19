@@ -21,7 +21,7 @@ from math import cos, pi
 from typing import List, Optional
 from warnings import warn
 
-from torch import Tensor
+from torch import Tensor, bfloat16, float16
 from torch.optim import Optimizer, lr_scheduler
 
 
@@ -54,7 +54,8 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
             Defaults to `steps // 20`.
         cooldown_steps: Number of cooldown steps.
             Defaults to `steps // 5`.
-        last_epoch: The index of last epoch.
+        last_epoch: Index of the last completed epoch. Construction advances to
+            the next epoch, with epoch 0 using the first scheduled rate.
             Defaults to -1.
         scaling: Method to calculate learning rate given ratio, should be one of "percentile" or "numerical".
             Defaults to "percentile" if `final_lr_ratio` is set, otherwise "numerical".
@@ -68,6 +69,7 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
         >>> lrs = []
         >>> for epoch in range(5):
         ...     lrs.append(scheduler.get_lr()[0])
+        ...     optimizer.step()
         ...     scheduler.step()
         >>> [round(lr, 10) for lr in lrs]
         [0.1, 0.01, 0.001, 0.0001, 1e-09]
@@ -75,6 +77,7 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
         >>> lrs = []
         >>> for epoch in range(5):
         ...     lrs.append(scheduler.get_lr()[0])
+        ...     optimizer.step()
         ...     scheduler.step()
         >>> [round(lr, 10) for lr in lrs]
         [0.3330753446, 0.0187302031, 0.000533897, 3.00232e-05, 1e-09]
@@ -82,6 +85,7 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
         >>> lrs = []
         >>> for epoch in range(5):
         ...     lrs.append(scheduler.get_lr()[0])
+        ...     optimizer.step()
         ...     scheduler.step()
         >>> [round(lr, 2) for lr in lrs]
         [0.8, 0.6, 0.4, 0.2, 0.0]
@@ -130,9 +134,6 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
             raise ValueError(f"`final_lr` must be positive, but got {final_lr}")
         if min_lr < 0:
             raise ValueError(f"`min_lr` must be positive, but got {min_lr}")
-        self.strategies = {
-            k: v for k, v in self.__class__.__dict__.items() if callable(v) and (not k.startswith("_") or k in "get_lr")
-        }
         if method not in self.strategies:
             raise ValueError(f"Scaling method must be one of {self.strategies.keys()}, but got {method}")
 
@@ -156,52 +157,55 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
         self.cooldown_steps_begin = self.total_steps - self.cooldown_steps
         super().__init__(optimizer, last_epoch)
 
+    @property
+    def strategies(self):
+        return {
+            name: method
+            for name, method in vars(type(self)).items()
+            if callable(method) and not name.startswith("_") and name != "get_lr"
+        }
+
     def get_lr(self) -> List[float | Tensor]:
-        step_count = self._step_count
+        step_count = self.last_epoch + 1
         if step_count > self.total_steps + 1 or step_count < 1:
             warn(
                 f"Step count {step_count} is out of range [1, {self.total_steps + 1}]",
                 category=RuntimeWarning,
                 stacklevel=2,
             )
-        return [self._get_lr(lr, step_count) for lr in self.base_lrs]
+        progress = min(max(step_count / self.total_steps, 0.0), 1.0)
+        ratio = getattr(self, self.method)(progress)
+        return [self._get_lr(lr, step_count, ratio) for lr in self.base_lrs]
 
-    def _get_lr(
-        self,
-        lr: float | Tensor,
-        step_count: Optional[int] = None,
-        progress: Optional[float] = None,
-        warmup_ratio: Optional[float] = None,
-        cooldown_ratio: Optional[float] = None,
-        scaling: Optional[str] = None,
-    ) -> float | Tensor:
-        scaling = scaling or self.scaling
-        step_count = step_count or self._step_count
-        progress = progress or min(max(step_count / self.total_steps, 0.0), 1.0)
+    def _get_lr(self, lr: float | Tensor, step_count: int, ratio: float) -> float | Tensor:
+        # The endpoint or its reciprocal may be outside the rate's range
+        # even when the interpolated learning rate is representable.
+        dtype = lr.dtype if isinstance(lr, Tensor) else None
+        if isinstance(lr, Tensor) and dtype in (float16, bfloat16):
+            lr = lr.float()
         final_lr: float | Tensor
         if self.final_lr is not None:
             final_lr = self.final_lr
         else:
             assert self.final_lr_ratio is not None
             final_lr = lr * self.final_lr_ratio
-        ratio = getattr(self, self.method)(progress)
-        if scaling == "percentile":
+        if self.scaling == "percentile":
             if isinstance(lr, Tensor):
                 denominator = lr.masked_fill(lr == 0, 1)
                 lr = lr * pow(final_lr / denominator, ratio)
             elif lr != 0:
                 lr = lr * pow(final_lr / lr, ratio)
-        elif scaling == "numerical":
+        elif self.scaling == "numerical":
             lr = (1 - ratio) * (lr - final_lr) + final_lr
         else:
-            raise ValueError(f"Method must be one of ['percentile', 'numerical'], but got {scaling}")
+            raise ValueError(f"Method must be one of ['percentile', 'numerical'], but got {self.scaling}")
         if self.warmup_steps > step_count > 0:
-            warmup_ratio = warmup_ratio or step_count / self.warmup_steps
+            warmup_ratio = step_count / self.warmup_steps
             lr = warmup_ratio * (lr - self.min_lr) + self.min_lr
         elif self.cooldown_steps > 0 and step_count > self.cooldown_steps_begin:
-            cooldown_ratio = cooldown_ratio or 1 - (step_count - self.cooldown_steps_begin) / self.cooldown_steps
+            cooldown_ratio = 1 - (step_count - self.cooldown_steps_begin) / self.cooldown_steps
             lr = cooldown_ratio * (lr - self.min_lr) + self.min_lr
-        return lr.clamp_min(self.min_lr) if isinstance(lr, Tensor) else max(self.min_lr, lr)
+        return lr.clamp_min(self.min_lr).to(dtype=dtype) if isinstance(lr, Tensor) else max(self.min_lr, lr)
 
     def linear(self, progress: float) -> float:
         return progress

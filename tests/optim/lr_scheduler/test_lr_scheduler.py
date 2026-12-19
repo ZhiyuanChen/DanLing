@@ -55,6 +55,38 @@ class TestLRScheduler:
             scheduler.step()
         assert rates == expected
 
+    @pytest.mark.parametrize("epoch", [1, 5, 8])
+    def test_resume_epoch(self, optimizer, epoch):
+        scheduler = LRScheduler(optimizer, total_steps=10, warmup_steps=3)
+        for _ in range(epoch):
+            optimizer.step()
+            scheduler.step()
+
+        resumed = LRScheduler(optimizer, total_steps=10, warmup_steps=3, last_epoch=epoch - 1)
+        assert resumed.last_epoch == scheduler.last_epoch
+        assert resumed.get_last_lr() == scheduler.get_last_lr()
+
+    @pytest.mark.parametrize("rate", [1.0, torch.tensor(1.0)])
+    def test_resume_checkpoint(self, parameter, tmp_path, rate):
+        optimizer = optim.SGD([parameter], lr=rate)
+        scheduler = LRScheduler(optimizer, total_steps=10, final_lr=0, method="linear")
+        for _ in range(5):
+            optimizer.step()
+            scheduler.step()
+        path = tmp_path / "checkpoint.pt"
+        torch.save((optimizer.state_dict(), scheduler.state_dict()), path)
+
+        optimizer_state, scheduler_state = torch.load(path, weights_only=True)
+        optimizer = optim.SGD([parameter], lr=1.0)
+        resumed = LRScheduler(optimizer, total_steps=10)
+        resumed.load_state_dict(scheduler_state)
+        optimizer.load_state_dict(optimizer_state)
+        torch.testing.assert_close(resumed.get_last_lr(), scheduler.get_last_lr())
+        optimizer.step()
+        resumed.step()
+        assert resumed.last_epoch == 6
+        assert float(optimizer.param_groups[0]["lr"]) == pytest.approx(0.3)
+
     @pytest.mark.parametrize("scaling", ["percentile", "numerical"])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_tensor_rate(self, scaling, dtype):
@@ -84,6 +116,17 @@ class TestLRScheduler:
             if step < 10:
                 optimizer.step()
                 scheduler.step()
+
+    @pytest.mark.parametrize("endpoint", [{"final_lr_ratio": 1e-3}, {"final_lr": 1e-8}])
+    def test_half_interpolation(self, parameter, endpoint):
+        rate = torch.tensor(1e-5, dtype=torch.float16)
+        initial = float(rate)
+        optimizer = optim.SGD([parameter], lr=rate)
+        scheduler = LRScheduler(optimizer, total_steps=2, method="linear", scaling="percentile", **endpoint)
+        final = endpoint.get("final_lr", initial * 1e-3)
+        expected = rate.new_tensor((initial * final) ** 0.5)
+        torch.testing.assert_close(scheduler.get_lr()[0], expected, atol=0, rtol=0)
+        torch.testing.assert_close(optimizer.param_groups[0]["lr"], expected, atol=0, rtol=0)
 
     @pytest.mark.parametrize("rate", [0.0, torch.tensor(0.0)])
     def test_frozen(self, rate):
