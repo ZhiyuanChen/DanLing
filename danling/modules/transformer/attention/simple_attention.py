@@ -24,7 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .multihead_attention import _merge_masks
+from .multihead_attention import _attention_weights, _merge_masks
 
 
 class SimpleAttention(nn.Module):
@@ -118,7 +118,9 @@ class SimpleAttention(nn.Module):
         k = k.reshape(-1, batch_size * self.num_heads, self.head_dim).transpose(0, 1)
         v = v.reshape(-1, batch_size * self.num_heads, self.head_dim).transpose(0, 1)
 
-        attn_mask = _merge_masks(attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype)
+        attn_bias, attn_mask = _merge_masks(
+            attn_bias, attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype
+        )
 
         # (deep breath) calculate attention and out projection
         attn_output, attn_output_weights = self.attention(q, k, v, attn_bias, attn_mask)
@@ -164,11 +166,7 @@ class SimpleAttention(nn.Module):
         q = q * self.scaling
         # (B, Nt, E) x (B, E, Ns) -> (B, Nt, Ns)
         attn = torch.bmm(q, k.transpose(-2, -1))
-        if attn_bias is not None:
-            attn += attn_bias
-        if attn_mask is not None:
-            attn += attn_mask
-        attn = F.softmax(attn, dim=-1)
+        attn = _attention_weights(attn, attn_bias, attn_mask)
         attn = self.dropout(attn)
         # (B, Nt, Ns) x (B, Ns, E) -> (B, Nt, E)
         output = torch.bmm(attn, v)

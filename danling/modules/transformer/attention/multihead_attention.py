@@ -25,34 +25,74 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
-def _additive_mask(mask: Tensor, dtype: torch.dtype) -> Tensor:
-    if mask.dtype == torch.bool:
-        return torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, float("-inf"))
-    if not mask.is_floating_point():
-        raise ValueError(f"Expected a float or bool attention mask, got {mask.dtype}.")
-    return mask
-
-
 def _merge_masks(
+    attn_bias: Optional[Tensor],
     attn_mask: Optional[Tensor],
     key_padding_mask: Optional[Tensor],
     batch_size: int,
     num_heads: int,
     source_len: int,
     dtype: torch.dtype,
-) -> Optional[Tensor]:
-    if attn_mask is not None:
-        attn_mask = _additive_mask(attn_mask, dtype)
-    if key_padding_mask is None:
-        return attn_mask
-    if key_padding_mask.shape != (batch_size, source_len):
-        raise ValueError(
-            f"key_padding_mask should have shape {(batch_size, source_len)}, but got {key_padding_mask.shape}"
-        )
-    padding = _additive_mask(key_padding_mask, dtype)
-    padding = padding.view(batch_size, 1, 1, source_len).expand(-1, num_heads, -1, -1)
-    padding = padding.reshape(batch_size * num_heads, 1, source_len)
-    return padding if attn_mask is None else attn_mask + padding
+) -> Tuple[Optional[Tensor], Optional[Tensor]]:
+    if key_padding_mask is not None:
+        if key_padding_mask.shape != (batch_size, source_len):
+            raise ValueError(
+                f"key_padding_mask should have shape {(batch_size, source_len)}, but got {key_padding_mask.shape}"
+            )
+        padding = key_padding_mask.view(batch_size, 1, 1, source_len).expand(-1, num_heads, -1, -1)
+        key_padding_mask = padding.reshape(batch_size * num_heads, 1, source_len)
+
+    # Any two offsets can cancel. Accumulate before rounding to the score
+    # dtype so an intermediate sum cannot overflow FP16 or erase a small bias.
+    dtype = torch.promote_types(dtype, torch.float32)
+    if attn_bias is not None:
+        dtype = torch.promote_types(dtype, attn_bias.dtype)
+    additive = None
+    blocked = None
+    for mask in (attn_mask, key_padding_mask):
+        if mask is None:
+            continue
+        if mask.is_floating_point():
+            if additive is None:
+                additive = mask
+            else:
+                dtype = torch.promote_types(dtype, torch.promote_types(additive.dtype, mask.dtype))
+                additive = additive.to(dtype) + mask.to(dtype)
+            # A negative-infinity exclusion takes precedence over any
+            # nonfinite bias supplied by the other operands.
+            if attn_bias is None and (attn_mask is None or key_padding_mask is None):
+                continue
+            mask = mask.isneginf()
+        elif mask.dtype != torch.bool:
+            raise ValueError(f"Expected a float or bool attention mask, got {mask.dtype}.")
+        blocked = mask if blocked is None else blocked | mask
+    if attn_bias is None:
+        return additive, blocked
+    if additive is not None:
+        dtype = torch.promote_types(dtype, additive.dtype)
+        attn_bias = attn_bias.to(dtype) + additive.to(dtype)
+    return attn_bias, blocked
+
+
+def _attention_weights(scores: Tensor, bias: Optional[Tensor], mask: Optional[Tensor]) -> Tensor:
+    if bias is None and mask is None:
+        return F.softmax(scores, dim=-1)
+    dtype = scores.dtype
+    # Keep small logit differences through softmax even with a large shared offset.
+    if bias is not None or (mask is not None and mask.is_floating_point()):
+        scores = scores.to(torch.promote_types(dtype, torch.float32))
+    if bias is not None:
+        scores += bias
+    if mask is not None:
+        if mask.dtype == torch.bool:
+            scores.masked_fill_(mask, -torch.inf)
+        else:
+            scores += mask
+    # Left padding and a causal mask can leave no visible key. Keep both
+    # softmax and its backward finite, with zero weight on every blocked key.
+    empty = scores.isneginf().all(dim=-1, keepdim=True)
+    scores.masked_fill_(empty, 0.0)
+    return F.softmax(scores, dim=-1).masked_fill(empty, 0.0).to(dtype)
 
 
 class MultiHeadAttention(nn.Module):
@@ -213,9 +253,13 @@ class MultiHeadAttention(nn.Module):
                 key_padding_mask = F.pad(key_padding_mask, (0, 1))
 
         # update source sequence length after adjustments
+        if attn_bias is not None and attn_bias.ndim and attn_bias.size(-1) == source_len and k.size(1) > source_len:
+            attn_bias = F.pad(attn_bias, (0, k.size(1) - source_len))
         source_len = k.shape[1]
 
-        attn_mask = _merge_masks(attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype)
+        attn_bias, attn_mask = _merge_masks(
+            attn_bias, attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype
+        )
 
         # (deep breath) calculate attention and out projection
         attn_output, attn_output_weights = self.attention(q, k, v, attn_bias, attn_mask)
@@ -261,11 +305,7 @@ class MultiHeadAttention(nn.Module):
         q = q * self.scaling
         # (B, Nt, E) x (B, E, Ns) -> (B, Nt, Ns)
         attn = torch.bmm(q, k.transpose(-2, -1))
-        if attn_bias is not None:
-            attn += attn_bias
-        if attn_mask is not None:
-            attn += attn_mask
-        attn = F.softmax(attn, dim=-1)
+        attn = _attention_weights(attn, attn_bias, attn_mask)
         attn = self.dropout(attn)
         # (B, Nt, Ns) x (B, Ns, E) -> (B, Nt, E)
         output = torch.bmm(attn, v)
