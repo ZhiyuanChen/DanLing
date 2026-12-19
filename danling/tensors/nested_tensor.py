@@ -3524,6 +3524,7 @@ class NestedTensor(torch.Tensor):
         *,
         device: torch.device | None = None,
         dtype: torch.dtype = torch.long,
+        match_static: bool = False,
     ) -> tuple[Tensor | slice, ...]:
         target_device = self.device if device is None else device
         batch_idx, local_idx = self._packed_batch_local_indices(flat_idx, device=target_device, dtype=dtype)
@@ -3533,7 +3534,13 @@ class NestedTensor(torch.Tensor):
 
         dense_index: list[Tensor | slice] = [batch_idx]
         for dim in range(self._physical_shape.size(1)):
-            dense_index.append(coord_by_dim[dim] if dim in coord_by_dim else slice(None))
+            if dim in coord_by_dim:
+                dense_index.append(coord_by_dim[dim])
+            elif match_static:
+                # The padded canvas may reserve more space than the packed tail.
+                dense_index.append(slice(None, self._packed_values.size(1 + self._static_dims.index(dim))))
+            else:
+                dense_index.append(slice(None))
         return tuple(dense_index)
 
     def _physical_shape_like_batch_dense(self, batch_dense_shape: Sequence[int | torch.SymInt]) -> Tensor:
