@@ -21,9 +21,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 
 from danling.runners import ParallelRunner, TorchRunner
 from danling.runners.checkpoints.torch_distributed import (
@@ -48,6 +50,49 @@ from tests.runners.checkpoints.utils import (
 from tests.runners.distributed import require_gloo, run_distributed
 
 pytestmark = pytest.mark.filterwarnings("ignore:torch.distributed is disabled.*:UserWarning")
+
+
+class TestModelExport:
+    @pytest.mark.parametrize("backend", ["file", "dcp"])
+    def test_queued_snapshots(self, runner_factory, backend):
+        class ModelRunner(TorchRunner):
+            def __init__(self, config):
+                super().__init__(config)
+                self.model = torch.nn.BatchNorm1d(2)
+                self.model.register_buffer("flags", torch.tensor([True, False]))
+
+        runner = runner_factory(
+            {"device": "cpu", "ckpt": {"backend": backend, "async_mode": "async", "export_dtype": "fp16"}},
+            runner_type=ModelRunner,
+        )
+        model = runner.model
+        root = Path(runner.workspace.checkpoint_dir)
+        for step in (1, 2):
+            model.running_mean.fill_(step)
+            model.num_batches_tracked.fill_(step)
+            model.flags.logical_not_()
+            runner.save_model_checkpoint(str(step))
+            assert runner.checkpoint_manager.maybe_wait_for_staging(timeout=5)
+        model.running_mean.zero_()
+        model.num_batches_tracked.zero_()
+        model.flags.zero_()
+        assert runner.checkpoint_manager.wait(timeout=10)
+
+        keys = ("running_mean", "num_batches_tracked", "flags")
+        for step in (1, 2):
+            if backend == "dcp":
+                checkpoint = root / f"{step}.pointer"
+                metadata = dcp.FileSystemReader(_target_path(root, str(step))).read_metadata()
+                dtypes = [metadata.state_dict_metadata[f"model.{key}"].properties.dtype for key in keys]
+            else:
+                checkpoint = root / f"{step}.pth"
+                state = torch.load(checkpoint, weights_only=True)["model"]
+                dtypes = [state[key].dtype for key in keys]
+            assert dtypes == [torch.float16, torch.int64, torch.bool]
+            runner.load_pretrained(checkpoint)
+            torch.testing.assert_close(model.running_mean, torch.full((2,), float(step)))
+            torch.testing.assert_close(model.num_batches_tracked, torch.tensor(step))
+            torch.testing.assert_close(model.flags, torch.tensor([step == 2, step == 1]))
 
 
 def test_rank_rng_and_loader_resume(tmp_path: Path) -> None:
@@ -80,11 +125,15 @@ def test_resume_results_and_best(tmp_path, backend):
         source.train_state.global_step = 2
         source.append_result({"val": {"loss": 0.1}}, index=2)
         source.save_checkpoint(force=True)
+        latest = Path(source.workspace.checkpoint_dir) / "latest.pth" if backend == "file" else "latest"
+        restored.load_checkpoint(latest)
+        # Publishing another latest at the same step must leave best immutable.
+        restored.train_state.epoch += 1
+        restored.save_checkpoint(force=True, save_best=False)
         source.train_state.global_step = 9
         metric = torch.tensor([0.7, 0.8], dtype=torch.float64)
         source.append_result({"val": {"loss": 0.5, "new_metric": metric}}, index=9)
         source.save_checkpoint(force=True)
-        latest = Path(source.workspace.checkpoint_dir) / "latest.pth" if backend == "file" else "latest"
         restored.load_checkpoint(latest)
         assert list(restored.results) == [2, 9]
         assert restored.results[2] == source.results[2]
@@ -97,6 +146,7 @@ def test_resume_results_and_best(tmp_path, backend):
         best_path = Path(restored.workspace.checkpoint_dir) / "best.pth" if backend == "file" else "best"
         best = restored.read_checkpoint(best_path)
         assert best["state"]["train"]["global_step"] == 2
+        assert best["state"]["train"]["epoch"] == 0
         assert best["results"] == {2: {"val": {"loss": 0.1}}}
     finally:
         source.close()
@@ -227,11 +277,13 @@ def test_optimizer_round_trip_update(tmp_path, native_fqns, optimizer_cls, updat
                 update(destination, parameter="bias")
                 assert destination.model.bias in destination.optimizer.state
                 assert destination.model.weight not in destination.optimizer.state
+                destination.model.weight.sum().backward()
         else:
             assert not restored.optimizer.state
         restored.load_checkpoint("latest")
         healed.load_checkpoint(snapshot)
         for destination in (restored, healed):
+            destination.optimizer.zero_grad()
             for original, loaded in zip(source.model.parameters(), destination.model.parameters()):
                 torch.testing.assert_close(original, loaded)
                 for key, expected in source.optimizer.state.get(original, {}).items():
@@ -254,16 +306,108 @@ def test_optimizer_round_trip_update(tmp_path, native_fqns, optimizer_cls, updat
         healed.close()
 
 
-def test_async_checkpoint_writes_latest(tmp_path: Path) -> None:
-    runner = _CheckpointRunner(tmp_path, config={"ckpt.async_mode": "async", "ckpt.interval": 1})
-    manager = TorchDistributedCheckpointManager(runner)
+@pytest.mark.parametrize("async_mode", ["disabled", "async"])
+def test_failed_upload_preserves_latest(tmp_path, async_mode):
+    class Runner(_CheckpointRunner):
+        def state_dict(self):
+            state = super().state_dict()
+            if self.train_state.global_step:
+                state["model"]["_extra_state"] = lambda: None
+            return state
 
-    runner.train_state.global_step = 1
-    manager.save_checkpoint()
-    assert manager.close(timeout=10.0) is True
-    target = _target_path(tmp_path, "latest")
-    assert (target / ".metadata").exists()
-    assert (target / "runner.yaml").exists()
+    runner = Runner(tmp_path, config={"ckpt.async_mode": async_mode})
+    manager = TorchDistributedCheckpointManager(runner)
+    try:
+        manager.save_checkpoint(force=True)
+        assert manager.wait(timeout=10)
+        runner.train_state.global_step = 1
+        with pytest.warns(RuntimeWarning, match="checkpoint failed"):
+            manager.save_checkpoint(force=True)
+            assert manager.wait(timeout=10)
+        assert manager.checkpoint_health.error_count == 1
+        runner.train_state.global_step = 0
+        assert manager.load_checkpoint("latest")["state"]["global_step"] == 0
+    finally:
+        manager.close()
+
+
+class _Cursor(NamedTuple):
+    position: int
+
+
+@pytest.mark.parametrize("async_mode", ["disabled", "async"])
+def test_interleaved_writers(tmp_path, async_mode):
+    config = {"ckpt.async_mode": async_mode}
+    first, second = (_CheckpointRunner(tmp_path, config=config) for _ in range(2))
+    source, resumed = (TorchDistributedCheckpointManager(runner) for runner in (first, second))
+    try:
+        source.save_checkpoint(force=True)
+        assert source.wait(timeout=10)
+        resumed.load_checkpoint("latest")
+        second.is_best = True
+        second.train_state.global_step = first.train_state.global_step = 1
+        second.train_state.epoch = 1
+        resumed.save_checkpoint(force=True)
+        assert resumed.wait(timeout=10)
+        first.train_state.epoch = 2
+        source.save_checkpoint(force=True, save_best=False)
+        assert source.wait(timeout=10)
+        assert source.load_checkpoint("best")["state"]["epoch"] == 1
+        assert source.load_checkpoint("latest")["state"]["epoch"] == 2
+    finally:
+        source.close()
+        resumed.close()
+
+
+def test_loader_cursor_views(tmp_path):
+    class Loader:
+        def state_dict(self):
+            positions = buffer[7:10]
+            return {"positions": positions, "cursor": positions[:1], "tail": buffer[-1:]}
+
+    buffer = torch.arange(262144)
+    runner = _CheckpointRunner(tmp_path)
+    runner.dataloaders["train"] = Loader()
+    manager = TorchDistributedCheckpointManager(runner)
+    try:
+        manager.save_checkpoint(force=True)
+        saved = manager.load_checkpoint("latest")["dataloaders"]["train"]
+        saved["cursor"].add_(1)
+        assert saved["positions"].tolist() == [8, 8, 9]
+        assert saved["tail"].item() == len(buffer) - 1
+        assert sum(p.stat().st_size for p in _target_path(tmp_path, "latest").iterdir()) < buffer.nbytes
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("async_mode", ["disabled", "async"])
+def test_loader_snapshot(tmp_path, async_mode):
+    class Loader:
+        position = 0
+
+        def state_dict(self):
+            return {"cursor": _Cursor(self.position)} if self.position else {}
+
+        def load_state_dict(self, state):
+            self.position = state["cursor"].position
+
+    runner = _CheckpointRunner(tmp_path, config={"ckpt.async_mode": async_mode, "dataloader.batch_size": 8})
+    manager = TorchDistributedCheckpointManager(runner)
+    try:
+        runner.dataloaders["train"] = Loader()
+        runner.dataloaders["train"].position = 2
+        manager.save_model_checkpoint()
+        manager.save_checkpoint(force=True)
+        runner.config.dataloader.batch_size = 64
+        runner.dataloaders["train"] = Loader()
+        assert manager.wait(timeout=10)
+        checkpoint = manager.load_checkpoint("latest")
+        runner.dataloaders.load_state_dict(checkpoint["dataloaders"])
+        assert runner.dataloaders["train"].position == 2
+        config = manager.read_config(tmp_path / "latest")
+        assert config.dataloader.batch_size == checkpoint["runner"]["dataloader"]["batch_size"] == 8
+    finally:
+        manager.close()
 
 
 def test_config_sidecar_round_trip(tmp_path: Path) -> None:
@@ -289,15 +433,18 @@ def test_config_sidecar_round_trip(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("async_mode", ["disabled", "async"])
 def test_sidecar_failure(tmp_path: Path, async_mode):
-    runner = _CheckpointRunner(tmp_path, config={"ckpt.async_mode": async_mode, "ckpt.interval": 1})
+    class InvalidConfigRunner(_CheckpointRunner):
+        def state_dict(self):
+            return {**super().state_dict(), "runner": 1}
+
+    runner = InvalidConfigRunner(tmp_path, config={"ckpt.async_mode": async_mode, "ckpt.interval": 1})
     manager = TorchDistributedCheckpointManager(runner)
     target = "ckpt-e000001-g000000000001-q000001"
-    (tmp_path / target / "runner.yaml").mkdir(parents=True)
     runner.train_state.global_step = 1
     with pytest.warns(RuntimeWarning, match="checkpoint failed"):
         manager.save_checkpoint(epochs=0)
         assert manager.close(timeout=10.0)
-    _assert_checkpoint_failure(manager, IsADirectoryError, target)
+    _assert_checkpoint_failure(manager, TypeError, target)
     assert manager.checkpoint_health.last_successful_target is None
     assert not (tmp_path / "latest.pointer").exists()
     assert _checkpoint_targets(tmp_path) == []
@@ -491,8 +638,10 @@ def test_history_retention(tmp_path: Path) -> None:
         if epoch == 0:
             first_checkpoint = _target_path(tmp_path, "ckpt-e000001")
 
+    manager.save_checkpoint(epochs=2, last_step=True)
     assert first_checkpoint is not None
     assert manager.close(timeout=1.0) is True
+    assert len(_checkpoint_targets(tmp_path)) == 2
     assert not first_checkpoint.exists()
     assert _target_path(tmp_path, "ckpt-e000002").exists()
     assert _target_path(tmp_path, "ckpt-e000003").exists()

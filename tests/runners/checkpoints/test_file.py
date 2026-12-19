@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import errno
 import json
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
@@ -181,7 +182,6 @@ def test_partial_alias_failure(tmp_path: Path) -> None:
     manager = FileCheckpointManager(runner)
     best_dir = tmp_path / "best.pth"
     best_dir.mkdir()
-    (best_dir / "latest.pth").mkdir()
 
     with pytest.warns(RuntimeWarning, match="checkpoint failed"):
         manager.save_checkpoint(epochs=0)
@@ -191,6 +191,7 @@ def test_partial_alias_failure(tmp_path: Path) -> None:
     assert health.last_failed_alias == "best.pth"
     assert health.last_successful_target == "ckpt-e000001.pth"
     assert health.last_successful_aliases == ("latest.pth", "ckpt-e000001.pth")
+    assert not list(best_dir.iterdir())
     assert (tmp_path / "latest.pth").is_file()
     assert (tmp_path / "ckpt-e000001.pth").is_file()
     assert manager.close(timeout=1.0) is True
@@ -384,6 +385,11 @@ def test_async_reliable_exports(tmp_path: Path) -> None:
         manager.close(timeout=1.0)
 
 
+@dataclass
+class _Extra:
+    values: deque[torch.Tensor]
+
+
 def test_async_state_snapshot(tmp_path: Path) -> None:
     class SnapshotRunner(BlockingRunner):
         def __init__(self, directory):
@@ -391,7 +397,11 @@ def test_async_state_snapshot(tmp_path: Path) -> None:
             self.weight = torch.ones(2, 2)
 
         def state_dict(self):
-            return {"model": {"weight": self.weight}}
+            extra = _Extra(deque([self.weight * torch.tensor(2.0, requires_grad=True)]))
+            return {
+                "model": {"weight": self.weight, "_extra_state": extra},
+                "train_progress": {"confusion": self.weight.numpy()},
+            }
 
     runner = SnapshotRunner(tmp_path)
     manager = FileCheckpointManager(runner)
@@ -403,6 +413,8 @@ def test_async_state_snapshot(tmp_path: Path) -> None:
         assert manager.close(timeout=1.0) is True
         payload = torch.load(tmp_path / "latest.pth", map_location="cpu", weights_only=False)
         torch.testing.assert_close(payload["model"]["weight"], torch.ones(2, 2))
+        torch.testing.assert_close(payload["model"]["_extra_state"].values[0], torch.full((2, 2), 2.0))
+        torch.testing.assert_close(torch.from_numpy(payload["train_progress"]["confusion"]), torch.ones(2, 2))
     finally:
         runner.release.set()
         manager.close(timeout=1.0)

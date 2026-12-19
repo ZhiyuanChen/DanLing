@@ -90,6 +90,16 @@ class TestDeepSpeedRunnerCheckpointPaths:
             assert config.seed == 1016
             assert config.logging.enabled is False
 
+    @pytest.mark.parametrize("latest_is_file", [True, False])
+    def test_native_latest_config(self, tmp_path: Path, latest_is_file: bool) -> None:
+        tag = tmp_path / ("step-7" if latest_is_file else "latest")
+        tag.mkdir()
+        RunnerConfig({"seed": 7}).yaml(tag / "runner.yaml")
+        if latest_is_file:
+            (tmp_path / "latest").write_text(tag.name, encoding="utf-8")
+        (tmp_path / "latest.pointer").write_text("missing", encoding="utf-8")
+        assert DeepSpeedRunner.read_config(tmp_path).seed == 7
+
     def test_save_failure(self, tmp_path: Path) -> None:
         class FailingModel:
             @staticmethod

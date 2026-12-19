@@ -21,15 +21,13 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 from warnings import warn
-
-import torch
 
 from .base import CheckpointManager
 
@@ -46,21 +44,10 @@ class CheckpointTask:
 class FileCheckpointManager(CheckpointManager):
     """Filesystem checkpoint manager with reliable history queue + latest-wins coalescing."""
 
-    _executor: ThreadPoolExecutor | None
-    _inflight: Future | None
-    _history_names_inflight_or_pending: set[str]
-    _warned_unsupported_staging_mode: bool
-    _retention_history: deque[str]
-    _closing: bool
-    _warned_submit_after_shutdown: bool
-
     def __init__(self, runner: Any) -> None:
         super().__init__(runner)
-        self._executor = None
-        self._history_names_inflight_or_pending = set()
+        self._executor: ThreadPoolExecutor | None = None
         self._warned_unsupported_staging_mode = False
-        self._retention_history = deque()
-        self._warned_submit_after_shutdown = False
 
     def save_checkpoint(
         self,
@@ -83,48 +70,24 @@ class FileCheckpointManager(CheckpointManager):
             return
 
         payload = self.build_checkpoint_payload(last_step=last_step)
-        async_mode = self.checkpoint_async_mode()
-        if async_mode != "disabled":
-            payload = self._snapshot_payload(payload)
         task = CheckpointTask(
             payload=payload,
             name=name,
             history_name=self.resolve_history_name(epochs, suffix=".pth") if should_persist else None,
             should_update_best=should_update_best,
-            reliable=last_step,
+            reliable=last_step or name != "latest",
         )
-        if async_mode == "async_with_pinned_mem" and not self._warned_unsupported_staging_mode:
-            warn(
-                "ckpt.async_mode='async_with_pinned_mem' is not supported by file backend; "
-                "falling back to regular async save",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            self._warned_unsupported_staging_mode = True
-        if async_mode == "disabled":
-            try:
-                self._persist_checkpoint_payload(task)
-            except Exception as exc:
-                self._on_checkpoint_task_failed(task, exc)
-                self.raise_checkpoint_error_if_requested()
-            return
-        with self._lock:
-            if task.history_name is not None:
-                if task.history_name in self._history_names_inflight_or_pending:
-                    task.history_name = None
-                else:
-                    self._history_names_inflight_or_pending.add(task.history_name)
-        self._enqueue_async_task(task)
+        self._submit_task(task)
 
     def save_model_checkpoint(self, name: str = "model") -> None:
         if not self.runner.config.get("ckpt.enabled", True):
             return
 
         payload = self.build_model_checkpoint_payload()
+        self._submit_task(CheckpointTask(payload, name, history_name=None, should_update_best=False, reliable=True))
+
+    def _submit_task(self, task: CheckpointTask) -> None:
         async_mode = self.checkpoint_async_mode()
-        if async_mode != "disabled":
-            payload = self._snapshot_payload(payload)
-        task = CheckpointTask(payload=payload, name=name, history_name=None, should_update_best=False, reliable=True)
         if async_mode == "async_with_pinned_mem" and not self._warned_unsupported_staging_mode:
             warn(
                 "ckpt.async_mode='async_with_pinned_mem' is not supported by file backend; "
@@ -137,23 +100,14 @@ class FileCheckpointManager(CheckpointManager):
             try:
                 self._persist_checkpoint_payload(task)
             except Exception as exc:
-                self._on_checkpoint_task_failed(task, exc)
+                self._on_task_failed(task, exc)
                 self.raise_checkpoint_error_if_requested()
             return
         self._enqueue_async_task(task)
 
-    @classmethod
-    def _snapshot_payload(cls, payload: Any) -> Any:
-        if torch.is_tensor(payload):
-            payload = payload.detach()
-            return payload.cpu() if payload.is_cuda else payload.clone()
-        if isinstance(payload, Mapping):
-            return {key: cls._snapshot_payload(value) for key, value in payload.items()}
-        if isinstance(payload, list):
-            return [cls._snapshot_payload(value) for value in payload]
-        if isinstance(payload, tuple):
-            return tuple(cls._snapshot_payload(value) for value in payload)
-        return payload
+    def _prepare_async_task(self, task: CheckpointTask, *, queued: bool) -> CheckpointTask:
+        task.payload = self._snapshot_payload(task.payload)
+        return task
 
     def load_model_state(
         self,
@@ -181,11 +135,15 @@ class FileCheckpointManager(CheckpointManager):
     def _persist_checkpoint_payload(self, task: CheckpointTask) -> None:
         checkpoint_dir = self.runner.workspace.checkpoint_dir
         latest_path = os.path.join(checkpoint_dir, f"{task.name}.pth")
-        latest_tmp_path = os.path.join(checkpoint_dir, f"{task.name}.tmp-{self.runner.id}.pth")
-        self.runner.save(task.payload, latest_tmp_path)
-        if not os.path.exists(latest_tmp_path):
-            raise RuntimeError(f"checkpoint temp file was not materialized for {latest_tmp_path!r}")
-        os.replace(latest_tmp_path, latest_path)
+        latest_tmp_path = os.path.join(checkpoint_dir, f"{task.name}.tmp-{self.runner.id}-{uuid4().hex}.pth")
+        try:
+            self.runner.save(task.payload, latest_tmp_path)
+            if not os.path.exists(latest_tmp_path):
+                raise RuntimeError(f"checkpoint temp file was not materialized for {latest_tmp_path!r}")
+            os.replace(latest_tmp_path, latest_path)
+        finally:
+            with suppress(OSError):
+                os.remove(latest_tmp_path)
         published_aliases = [os.path.basename(latest_path)]
         success_target = os.path.basename(latest_path)
 
@@ -194,10 +152,8 @@ class FileCheckpointManager(CheckpointManager):
             if self._update_checkpoint_alias(latest_path, history_path):
                 published_aliases.append(task.history_name)
                 success_target = task.history_name
-                to_delete = self._record_retention_entry(self._retention_history, task.history_name)
-                for stale_history in to_delete:
-                    stale_path = os.path.join(checkpoint_dir, stale_history)
-                    self.enqueue_purge_path(stale_path)
+                for stale in self.record_retained_checkpoint(task.history_name):
+                    self.enqueue_purge_path(os.path.join(checkpoint_dir, stale))
 
         if task.should_update_best:
             best_path = os.path.join(checkpoint_dir, "best.pth")
@@ -217,41 +173,16 @@ class FileCheckpointManager(CheckpointManager):
                 thread_name_prefix=f"danling-ckpt-{self.runner.id[:8]}",
             )
         try:
-            future = self._executor.submit(self._persist_checkpoint_payload, task)
+            return self._executor.submit(self._persist_checkpoint_payload, task)
         except RuntimeError as exc:
-            message = str(exc)
-            if "cannot schedule new futures after" not in message:
+            if "cannot schedule new futures after" not in str(exc):
                 raise
-
             self._closing = True
-            self._inflight = None
-            self._pending_latest = None
-            self._pending_reliable.clear()
-            self._history_names_inflight_or_pending.clear()
-            if not self._warned_submit_after_shutdown:
-                warn("checkpoint save skipped during shutdown", RuntimeWarning, stacklevel=2)
-                self._warned_submit_after_shutdown = True
+            warn("checkpoint save skipped during shutdown", RuntimeWarning, stacklevel=2)
             return None
-        return future
 
-    def _release_async_task_locked(self, task: CheckpointTask) -> None:
-        if task.history_name is not None:
-            self._history_names_inflight_or_pending.discard(task.history_name)
-
-    def _on_checkpoint_task_failed(self, task: CheckpointTask, exc: Exception) -> None:
+    def _on_task_failed(self, task: CheckpointTask, exc: BaseException) -> None:
         self.record_checkpoint_failure(exc, target=task.history_name or task.name)
-
-    def _on_async_task_failed(self, task: CheckpointTask, exc: Exception) -> None:
-        self._on_checkpoint_task_failed(task, exc)
-
-    def _on_async_task_start_failed(self, task: CheckpointTask, exc: Exception) -> None:
-        if task.history_name is not None:
-            with self._lock:
-                self._history_names_inflight_or_pending.discard(task.history_name)
-        super()._on_async_task_start_failed(task, exc)
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return self._wait_for_async_tasks(timeout=timeout)
 
     def close(self, timeout: float | None = None) -> bool:
         drained = False
@@ -267,20 +198,10 @@ class FileCheckpointManager(CheckpointManager):
             self._closing = True
             executor = self._executor
             self._executor = None
-            self._inflight = None
-            self._pending_latest = None
-            self._pending_reliable.clear()
-            self._history_names_inflight_or_pending.clear()
             self._retention_history.clear()
 
         if executor is not None:
-            if drained:
-                executor.shutdown(wait=True)
-            else:
-                try:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                except TypeError:
-                    executor.shutdown(wait=False)
+            executor.shutdown(wait=drained, cancel_futures=not drained)
 
         self._close_purge_worker()
         if close_error is not None:
@@ -296,21 +217,17 @@ class FileCheckpointManager(CheckpointManager):
             self.record_checkpoint_failure(exc, target=alias_path, alias=alias_name)
             return False
 
-        alias_tmp_path = f"{alias_path}.tmp-{self.runner.id}"
+        alias_tmp_path = f"{alias_path}.tmp-{self.runner.id}-{uuid4().hex}"
         try:
-            if os.path.lexists(alias_tmp_path):
-                os.remove(alias_tmp_path)
-            os.link(source_path, alias_tmp_path)
+            try:
+                os.link(source_path, alias_tmp_path)
+            except OSError:
+                shutil.copy2(source_path, alias_tmp_path)
             os.replace(alias_tmp_path, alias_path)
-            return True
-        except OSError:
-            if os.path.lexists(alias_tmp_path):
-                with suppress(OSError):
-                    os.remove(alias_tmp_path)
-
-        try:
-            shutil.copy2(source_path, alias_path)
         except OSError as exc:
             self.record_checkpoint_failure(exc, target=alias_path, alias=alias_name)
             return False
+        finally:
+            with suppress(OSError):
+                os.remove(alias_tmp_path)
         return True

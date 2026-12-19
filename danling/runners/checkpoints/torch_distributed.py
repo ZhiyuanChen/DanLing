@@ -21,15 +21,18 @@ from __future__ import annotations
 
 import os
 import pickle
-from collections import defaultdict, deque
+import re
+from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from io import BytesIO
-from time import monotonic, sleep
-from typing import Any
+from time import monotonic
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 from warnings import warn
 
 import torch
@@ -39,6 +42,9 @@ from torch.optim import Optimizer
 
 from ..config import RunnerConfig
 from .base import CheckpointManager
+
+if TYPE_CHECKING:
+    from .torch_ft import FTDataLoaderCheckpointTask
 
 with try_import() as dcp_runtime:
     import torch.distributed.checkpoint as dcp
@@ -78,46 +84,31 @@ class _PendingPointers:
     checkpoint_id: str
     target_name: str
     aliases: tuple[str, ...]
-    update_best: bool
     track_for_retention: bool = False
+    history_alias: str | None = None
 
 
 @dataclass(frozen=True)
 class TorchDistributedCheckpointTask:
     state: Mapping[str, Any]
-    checkpoint_id: str
     pointers: _PendingPointers
     no_dist: bool
     async_mode: str
     reliable: bool
     write_runner_config: bool = True
+    dataloader: FTDataLoaderCheckpointTask | None = None
+
+    @property
+    def checkpoint_id(self) -> str:
+        return self.pointers.checkpoint_id
 
 
+@dataclass(eq=False)
 class _PointerUpdateError(RuntimeError):
-    def __init__(
-        self,
-        alias: str,
-        target_name: str,
-        published_aliases: tuple[str, ...],
-        cause: Exception,
-    ) -> None:
-        super().__init__(alias, target_name, published_aliases, cause)
-
-    @property
-    def alias(self) -> str:
-        return self.args[0]
-
-    @property
-    def target_name(self) -> str:
-        return self.args[1]
-
-    @property
-    def published_aliases(self) -> tuple[str, ...]:
-        return self.args[2]
-
-    @property
-    def cause(self) -> Exception:
-        return self.args[3]
+    alias: str
+    target_name: str
+    published_aliases: tuple[str, ...]
+    cause: Exception
 
     def __str__(self) -> str:
         return f"failed to update pointer {self.alias!r} for {self.target_name!r}: {self.cause}"
@@ -133,11 +124,16 @@ class CheckpointPointerStore:
 
     def write(self, pointer: str, target_name: str) -> None:
         pointer_path = self.path(pointer)
-        tmp_path = f"{pointer_path}.tmp-{self.runner_id}"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            handle.write(target_name)
-            handle.write("\n")
-        os.replace(tmp_path, pointer_path)
+        tmp_path = f"{pointer_path}.tmp-{self.runner_id}-{uuid4().hex}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                handle.write(target_name)
+                handle.write("\n")
+            os.replace(tmp_path, pointer_path)
+        except OSError:
+            with suppress(OSError):
+                os.remove(tmp_path)
+            raise
 
     def read(self, pointer: str) -> str | None:
         pointer_path = self.path(pointer)
@@ -175,7 +171,7 @@ class CheckpointPointerStore:
             if not entry.endswith(".pointer"):
                 continue
             alias = entry[: -len(".pointer")]
-            if alias in {"latest", "best"}:
+            if not alias.startswith(("ckpt-s", "ckpt-e")) or not alias[6:].isdigit():
                 continue
             pointer_path = os.path.join(self.checkpoint_dir, entry)
             try:
@@ -202,35 +198,25 @@ class TorchDistributedCheckpointManager(CheckpointManager):
     def is_collective(self) -> bool:
         return True
 
-    _inflight: Future | None
-    _staging_future: Future | None
-    _save_sequence: int
-    _stager: Any | None
-    _retention_history: deque[str]
-    _async_process_group: Any | None
-    _owns_async_process_group: bool
-    _warned_async_process_group: bool
-    _pinned_memory_async_staging: bool
-    _pointer_store: CheckpointPointerStore
-
     def __init__(self, runner: Any) -> None:
         super().__init__(runner)
         dcp_runtime.check()
-        self._staging_future = None
+        # DCP's collective failure type inherits directly from BaseException.
+        self._save_errors = (Exception, dcp.CheckpointException)
+        self._staging_future: Future | None = None
         self._save_sequence = 0
-        self._stager = None
-        self._async_process_group = None
-        self._owns_async_process_group = False
+        self._refresh_save_sequence()
+        self._stager: Any = None
+        self._async_process_group: Any = None
         self._warned_async_process_group = False
-        self._pinned_memory_async_staging = DCP_PINNED_MEMORY_STAGING_AVAILABLE
-        if self.checkpoint_async_mode() == "async_with_pinned_mem" and not self._pinned_memory_async_staging:
+        if self.checkpoint_async_mode() == "async_with_pinned_mem" and not DCP_PINNED_MEMORY_STAGING_AVAILABLE:
             warn(
                 "ckpt.async_mode='async_with_pinned_mem' requested, but this PyTorch version does not expose "
                 "pinned-memory async staging; falling back to DCP async save",
                 RuntimeWarning,
                 stacklevel=2,
             )
-        self._retention_history = deque()
+        self._retention_targets: dict[str, str] = {}
         self._pointer_store = CheckpointPointerStore(self.runner.workspace.checkpoint_dir, self.runner.id)
 
     @staticmethod
@@ -276,13 +262,12 @@ class TorchDistributedCheckpointManager(CheckpointManager):
 
         if options_cls is None:
             options_cls = StateDictOptions
-        options_kwargs = dict(kwargs)
-        options_kwargs.setdefault("flatten_optimizer_state_dict", True)
+        kwargs.setdefault("flatten_optimizer_state_dict", True)
         try:
-            return options_cls(**options_kwargs)  # type: ignore[misc]
+            return options_cls(**kwargs)  # type: ignore[misc]
         except TypeError:
-            options_kwargs.pop("flatten_optimizer_state_dict", None)
-            return options_cls(**options_kwargs)  # type: ignore[misc]
+            kwargs.pop("flatten_optimizer_state_dict", None)
+            return options_cls(**kwargs)  # type: ignore[misc]
 
     @classmethod
     def export_model_optimizer_state(
@@ -298,17 +283,28 @@ class TorchDistributedCheckpointManager(CheckpointManager):
 
         options = cls.state_dict_options(options_cls, full_state_dict=False, cpu_offload=False, strict=strict)
         optimizers = cls._optimizer_sequence(optimizer)
-        context = nullcontext() if initialize_optimizer_state else cls._optimizer_export_guard(optimizers)
-        previous_states = [(optim, optim.state) for optim in optimizers] if initialize_optimizer_state else []
+        if not initialize_optimizer_state:
+            with cls._optimizer_export_guard(optimizers):
+                return dcp_get_state_dict(model, optimizers, options=options)
+        previous_states = [(optim, optim.state) for optim in optimizers]
+        # DCP skips constructing optimizer buffers when any gradient is present.
+        # Keep live gradients out of template initialization and restore them even on error.
+        gradients = {
+            param: param.grad for optim in optimizers for group in optim.param_groups for param in group["params"]
+        }
         try:
+            for param in gradients:
+                param.grad = None
             for optim, _ in previous_states:
                 optim.state = defaultdict(dict)
-            with context:
-                return dcp_get_state_dict(model, optimizers, options=options)
+            return dcp_get_state_dict(model, optimizers, options=options)
         except Exception:
             for optim, state in previous_states:
                 optim.state = state
             raise
+        finally:
+            for param, gradient in gradients.items():
+                param.grad = gradient
 
     @staticmethod
     def _optimizer_sequence(optimizer: Any) -> tuple[Any, ...]:
@@ -425,28 +421,18 @@ class TorchDistributedCheckpointManager(CheckpointManager):
 
         async_mode = self.checkpoint_async_mode()
         state = self.build_checkpoint_payload(last_step=last_step)
-        pointers, reliable = self._build_checkpoint_pointers(name=name, epochs=epochs, save_best=save_best)
+        pointers = self._build_checkpoint_pointers(name=name, epochs=epochs, update_best=should_update_best)
+        if pointers is None:
+            return
         task = TorchDistributedCheckpointTask(
             state=state,
-            checkpoint_id=pointers.checkpoint_id,
             pointers=pointers,
             no_dist=not (dist.is_available() and dist.is_initialized()),
             async_mode=async_mode,
-            reliable=reliable,
+            reliable=last_step,
         )
 
-        if async_mode != "disabled":
-            self._enqueue_async_task(task)
-            return
-
-        try:
-            self._save_task(task)
-        except Exception as exc:
-            if isinstance(exc, _PointerUpdateError):
-                self._on_pointer_update_failed(task, exc)
-            else:
-                self._on_checkpoint_task_failed(task, exc)
-            self.raise_checkpoint_error_if_requested()
+        self._submit_task(task)
 
     def _should_save_full_checkpoint(self) -> bool:
         """Whether this replica writes shared model-bearing checkpoints."""
@@ -457,22 +443,20 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             return
 
         async_mode = self.checkpoint_async_mode()
-        normalized_name = self._normalize_name(name)
+        normalized_name = name.removesuffix(".pth")
+        state = self.build_model_checkpoint_payload() if self._should_save_full_checkpoint() else None
         target_name = self._build_target_name(normalized_name)
         # All replicas consume a sequence number so later full checkpoints
         # still match their per-replica loader/RNG snapshots by target name.
-        if not self._should_save_full_checkpoint():
+        if state is None or target_name is None:
             return
         pointers = _PendingPointers(
             checkpoint_id=os.path.join(self.runner.workspace.checkpoint_dir, target_name),
             target_name=target_name,
             aliases=(normalized_name,),
-            update_best=False,
-            track_for_retention=False,
         )
         task = TorchDistributedCheckpointTask(
-            state=self.build_model_checkpoint_payload(),
-            checkpoint_id=pointers.checkpoint_id,
+            state=state,
             pointers=pointers,
             no_dist=not (dist.is_available() and dist.is_initialized()),
             async_mode=async_mode,
@@ -480,21 +464,23 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             write_runner_config=False,
         )
 
-        if async_mode != "disabled":
+        self._submit_task(task)
+
+    def _submit_task(self, task: TorchDistributedCheckpointTask) -> None:
+        if task.async_mode != "disabled":
             self._enqueue_async_task(task)
             return
-
         try:
-            self._save_task(task)
-        except Exception as exc:
-            if isinstance(exc, _PointerUpdateError):
-                self._on_pointer_update_failed(task, exc)
-            else:
-                self._on_checkpoint_task_failed(task, exc)
+            dcp.save(task.state, checkpoint_id=task.checkpoint_id, no_dist=task.no_dist)
+            self._on_task_succeeded(task)
+        except self._save_errors as exc:
+            self._on_task_failed(task, exc)
             self.raise_checkpoint_error_if_requested()
 
     def load_checkpoint(self, checkpoint: bytes | str | os.PathLike) -> dict[str, Any]:
         checkpoint_id = self._resolve_checkpoint_id(checkpoint)
+        # The destination runner may have been created before the source saved.
+        self._refresh_save_sequence()
         metadata = dcp.FileSystemReader(checkpoint_id).read_metadata()
         state = self.runner.state_dict()
         saved_keys = set(metadata.state_dict_metadata)
@@ -543,7 +529,18 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         return prefixes
 
     @staticmethod
-    def rank_local_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    def _pop_rank_local(state: dict[str, Any]) -> dict[str, Any]:
+        local: dict[str, Any] = {
+            key: state.pop(key) for key in ("dataloaders", "epoch_loss", "fault_tolerance") if key in state
+        }
+        runner_state = state.get("state")
+        if isinstance(runner_state, Mapping) and "rng" in runner_state:
+            state["state"] = runner_state = dict(runner_state)
+            local["rng"] = runner_state.pop("rng")
+        return local
+
+    @classmethod
+    def rank_local_state(cls, state: Mapping[str, Any]) -> dict[str, Any]:
         """Keep process RNG and loader cursors out of DCP's replicated-key deduplication."""
         state = dict(state)
         # Result rows and metric keys grow during training. Keep the public
@@ -554,21 +551,12 @@ class TorchDistributedCheckpointManager(CheckpointManager):
                 history = BytesIO()
                 torch.save(state[key], history)
                 state[key] = history.getvalue()
-        if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-            return state
-        local: dict[str, Any] = {}
-        for key in ("dataloaders", "epoch_loss", "fault_tolerance"):
-            if key in state:
-                local[key] = state.pop(key)
-        runner_state = state.get("state")
-        if isinstance(runner_state, Mapping) and "rng" in runner_state:
-            runner_state = dict(runner_state)
-            local["rng"] = runner_state.pop("rng")
-            state["state"] = runner_state
-        # A loader's nested keys can change after its iterator starts. Store its
-        # process-local state as one opaque item so a fresh iterator need not
-        # reproduce the saved schema before DCP can read it.
-        state["rank_local"] = {str(dist.get_rank()): pickle.dumps(local)}
+        # Even on one rank, a fresh loader cannot supply a load template for
+        # cursor fields that only appear after iteration has started.
+        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+        local = BytesIO()
+        torch.save(cls._snapshot_payload(cls._pop_rank_local(state)), local)
+        state["rank_local"] = {str(rank): local.getvalue()}
         return state
 
     @classmethod
@@ -610,36 +598,40 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         if isinstance(runner_state, Mapping) and isinstance(runner_state.get("train"), Mapping):
             state["state"] = runner_state = dict(runner_state)
             runner_state["train"] = train_state = dict(runner_state["train"])
-            for key in ("sampler_epochs", "step_mode_split_index", "step_mode_target", "last_evaluation_step"):
-                prefix_key = "state.train." + key
-                if not any(
-                    name == prefix_key or name.startswith(prefix_key + ".") for name in metadata.state_dict_metadata
-                ):
-                    train_state.pop(key, None)
-        state = cls.rank_local_state(state) if saved_ranks else dict(state)
-        if (
-            not saved_ranks
-            and "fault_tolerance" in state
-            and not any(
-                key == "fault_tolerance" or key.startswith("fault_tolerance.") for key in metadata.state_dict_metadata
-            )
+            for key, value in tuple(train_state.items()):
+                name = f"state.train.{key}"
+                if isinstance(value, Mapping):
+                    # Split names in sampler progress are unknown to a fresh runner.
+                    prefix = name + "."
+                    train_state[key] = {
+                        k[len(prefix) :]: None for k in metadata.state_dict_metadata if k.startswith(prefix)
+                    }
+                elif key not in {"global_step", "micro_step", "epoch"} and name not in metadata.state_dict_metadata:
+                    train_state.pop(key)
+        rank = str(0 if no_dist else dist.get_rank())
+        if saved_ranks:
+            cls._pop_rank_local(state)
+            state["rank_local"] = {rank: b""}
+        elif "fault_tolerance" in state and not any(
+            key == "fault_tolerance" or key.startswith("fault_tolerance.") for key in metadata.state_dict_metadata
         ):
             state.pop("fault_tolerance")
-        # A single-rank loader can also inspect a checkpoint written by a
-        # distributed world of size one, without changing the public payload.
-        if saved_ranks and "rank_local" not in state:
-            state["rank_local"] = {"0": b""}
         dcp.load(state, checkpoint_id=checkpoint_id, no_dist=no_dist)
-        for key in ("results", "epoch_results"):
-            if key in state:
-                state[key] = torch.load(BytesIO(state[key]), map_location="cpu", weights_only=False)
         if saved_ranks:
-            local = pickle.loads(state.pop("rank_local")[str(0 if no_dist else dist.get_rank())])
+            payload = state.pop("rank_local")[rank]
+            # Released multi-rank checkpoints used the default pickle protocol.
+            if payload.startswith(b"\x80"):
+                local = pickle.loads(payload)
+            else:
+                local = torch.load(BytesIO(payload), map_location="cpu", weights_only=False)
             for key in ("dataloaders", "epoch_loss", "fault_tolerance"):
                 if key in local:
                     state[key] = local[key]
             if "rng" in local:
                 state["state"] = {**state.get("state", {}), "rng": local["rng"]}
+        for key in ("results", "epoch_results"):
+            if isinstance(state.get(key), bytes):
+                state[key] = torch.load(BytesIO(state[key]), map_location="cpu", weights_only=False)
         return state
 
     def build_checkpoint_payload(self, *, last_step: bool = False) -> Mapping[str, Any]:
@@ -648,7 +640,7 @@ class TorchDistributedCheckpointManager(CheckpointManager):
     def load_model_checkpoint(self, checkpoint: bytes | str | os.PathLike) -> dict[str, Any]:
         checkpoint_id = self._resolve_checkpoint_id(checkpoint)
         state = dict(self.build_model_checkpoint_payload())
-        parts = getattr(self.runner, "model_parts", ())
+        parts = getattr(self.runner, "model_parts", None) or ()
         if len(parts) == 1 and "model" in state:
             prefixes = {name.split(".", 1)[0] for name in state["model"]}
             if len(prefixes) == 1 and next(iter(prefixes)).startswith("stage_"):
@@ -659,48 +651,6 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         no_dist = not (dist.is_available() and dist.is_initialized())
         dcp.load(state, checkpoint_id=checkpoint_id, no_dist=no_dist)
         return dict(state)
-
-    def wait(self, timeout: float | None = None) -> bool:
-        deadline = None if timeout is None else monotonic() + max(float(timeout), 0.0)
-        while True:
-            with self._lock:
-                inflight = self._inflight
-                staging_future = self._staging_future
-                pending_latest = self._pending_latest
-                pending_reliable = bool(self._pending_reliable)
-            if inflight is None and staging_future is None and pending_latest is None and not pending_reliable:
-                self.raise_checkpoint_error_if_requested()
-                return True
-
-            remaining = None if deadline is None else deadline - monotonic()
-            if remaining is not None and remaining <= 0:
-                return False
-            if inflight is not None:
-                try:
-                    inflight.result(timeout=remaining)
-                except FutureTimeoutError:
-                    return False
-                except Exception:
-                    # Exceptions are surfaced by `_on_async_task_done`.
-                    continue
-                sleep(0)
-                continue
-
-            if staging_future is not None:
-                try:
-                    staging_future.result(timeout=remaining)
-                except FutureTimeoutError:
-                    return False
-                except Exception as exc:
-                    self.record_checkpoint_failure(exc)
-                    self.raise_checkpoint_error_if_requested()
-                with self._lock:
-                    if self._staging_future is staging_future:
-                        self._staging_future = None
-                sleep(0)
-                continue
-
-            sleep(min(max(remaining, 0.0), 0.01) if remaining is not None else 0.01)
 
     def close(self, timeout: float | None = None) -> bool:
         drained = False
@@ -725,13 +675,11 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         stager = self._stager
         self._stager = None
         async_process_group = self._async_process_group
-        owns_async_process_group = self._owns_async_process_group
         self._async_process_group = None
-        self._owns_async_process_group = False
         self._clear_drained_state()
         if stager is not None:
             stager.close()
-        if owns_async_process_group and async_process_group is not None:
+        if async_process_group is not None:
             try:
                 dist.destroy_process_group(group=async_process_group)
             except Exception as exc:
@@ -752,7 +700,7 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             staging_future.result(timeout=timeout)
         except FutureTimeoutError:
             return False
-        except Exception as exc:
+        except self._save_errors as exc:
             self.record_checkpoint_failure(exc)
             self.raise_checkpoint_error_if_requested()
 
@@ -762,26 +710,11 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         self.raise_checkpoint_error_if_requested()
         return True
 
-    @staticmethod
-    def _normalize_name(name: str) -> str:
-        if name.endswith(".pth"):
-            return name[:-4]
-        return name
-
     def _clear_drained_state(self) -> None:
         with self._lock:
             self._closing = True
-            self._inflight = None
-            self._pending_latest = None
-            self._pending_reliable.clear()
-            self._retention_history.clear()
+            self._retention_targets.clear()
             self._staging_future = None
-
-    def _pointer_path(self, pointer: str) -> str:
-        return self._pointer_store.path(pointer)
-
-    def _write_pointer(self, pointer: str, target_name: str) -> None:
-        self._pointer_store.write(pointer, target_name)
 
     def read_pointer(self, pointer: str) -> str | None:
         return self._pointer_store.read(pointer)
@@ -799,9 +732,6 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             return
         self.purge_path(checkpoint_id)
 
-    def _remove_stale_history_pointers(self, target_name: str) -> None:
-        self._pointer_store.remove_stale_history_pointers(target_name)
-
     @staticmethod
     def _metadata_path(checkpoint_id: str) -> str:
         return os.path.join(checkpoint_id, ".metadata")
@@ -815,7 +745,7 @@ class TorchDistributedCheckpointManager(CheckpointManager):
                 return resolved_path
 
             if os.sep not in path_or_name:
-                normalized = self._normalize_name(path_or_name)
+                normalized = path_or_name.removesuffix(".pth")
                 candidate = os.path.join(self.runner.workspace.checkpoint_dir, normalized)
                 if os.path.isdir(candidate) and os.path.exists(self._metadata_path(candidate)):
                     return candidate
@@ -844,65 +774,43 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         return str(payload[1])
 
     def _is_async_task_reliable(self, task: TorchDistributedCheckpointTask) -> bool:
-        return task.reliable
+        # Distributed ranks must issue the same collectives in the same order.
+        return not task.no_dist or task.reliable or task.pointers.aliases != ("latest",)
 
-    def _on_async_task_succeeded(self, task: TorchDistributedCheckpointTask) -> None:
+    def _prepare_async_task(
+        self, task: TorchDistributedCheckpointTask, *, queued: bool
+    ) -> TorchDistributedCheckpointTask:
+        # DCP stages a directly submitted save. Queued saves must own their
+        # tensors before training resumes, including unchanged-dtype buffers.
+        if queued:
+            return replace(task, state=self._snapshot_payload(task.state))
         if task.write_runner_config:
-            try:
-                self._write_runner_config(task.checkpoint_id)
-            except Exception as exc:
-                self._on_checkpoint_task_failed(task, exc)
-                return
-        if not self._is_io_rank():
-            return
-        try:
+            # The sidecar is written after upload from this same submission.
+            return replace(task, state={**task.state, "runner": deepcopy(task.state["runner"])})
+        return task
+
+    def _on_task_succeeded(self, task: TorchDistributedCheckpointTask) -> None:
+        # Publish only after writing both the runner config and any replica state.
+        if task.write_runner_config:
+            self._write_runner_config(task)
+        self._publish_task(task)
+
+    def _publish_task(self, task: TorchDistributedCheckpointTask) -> None:
+        if self._is_io_rank():
             self.apply_pointer_updates(task.pointers)
-        except Exception as exc:
-            self._on_pointer_update_failed(task, exc)
 
-    def _on_checkpoint_task_failed(self, task: TorchDistributedCheckpointTask, exc: Exception) -> None:
-        self.record_checkpoint_failure(exc, target=task.pointers.target_name)
-        self.purge_unpublished_checkpoint(task)
-
-    def _on_pointer_update_failed(self, task: TorchDistributedCheckpointTask, exc: Exception) -> None:
-        failed_alias = None
-        published_aliases: tuple[str, ...] = ()
-        failure = exc
+    def _on_task_failed(self, task: TorchDistributedCheckpointTask, exc: BaseException) -> None:
+        alias = None
         if isinstance(exc, _PointerUpdateError):
-            failed_alias = exc.alias
-            published_aliases = exc.published_aliases
-            failure = exc.cause
-        if published_aliases:
-            self._record_published_pointer_target(task.pointers, published_aliases, emit=False)
-        self.record_checkpoint_failure(failure, target=task.pointers.target_name, alias=failed_alias)
+            if exc.published_aliases:
+                self._record_published_pointer_target(task.pointers, exc.published_aliases, emit=False)
+            alias = exc.alias
+            exc = exc.cause
+        self.record_checkpoint_failure(exc, target=task.pointers.target_name, alias=alias)
         self.purge_unpublished_checkpoint(task)
-
-    def _on_async_task_failed(self, task: TorchDistributedCheckpointTask, exc: Exception) -> None:
-        self._on_checkpoint_task_failed(task, exc)
 
     def _on_async_task_dropped(self, task: TorchDistributedCheckpointTask) -> None:
         self.purge_unpublished_checkpoint(task)
-
-    def _after_async_task_done_locked(self, future: Future, task: TorchDistributedCheckpointTask) -> None:
-        del future, task
-        if self._staging_future is not None and self._staging_future.done():
-            self._staging_future = None
-
-    @staticmethod
-    def _as_future(response: Any) -> Future | None:
-        if isinstance(response, Future):
-            return response
-        upload_completion = getattr(response, "upload_completion", None)
-        if isinstance(upload_completion, Future):
-            return upload_completion
-        return None
-
-    @staticmethod
-    def _as_staging_future(response: Any) -> Future | None:
-        staging_completion = getattr(response, "staging_completion", None)
-        if isinstance(staging_completion, Future):
-            return staging_completion
-        return None
 
     def _is_io_rank(self) -> bool:
         return (not self.runner.distributed) or self.runner.is_main_process
@@ -930,7 +838,6 @@ class TorchDistributedCheckpointManager(CheckpointManager):
             return None
 
         self._async_process_group = process_group
-        self._owns_async_process_group = True
         return process_group
 
     def _build_checkpoint_pointers(
@@ -938,63 +845,75 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         *,
         name: str,
         epochs: int,
-        save_best: bool,
-    ) -> tuple[_PendingPointers, bool]:
-        normalized_name = self._normalize_name(name)
+        update_best: bool,
+    ) -> _PendingPointers | None:
+        name = name.removesuffix(".pth")
         history_alias = self.resolve_history_name(epochs)
         if history_alias is not None:
-            history_alias = self._normalize_name(history_alias)
-
-        target_base = history_alias or normalized_name
-        target_name = self._build_target_name(target_base)
-        checkpoint_id = os.path.join(self.runner.workspace.checkpoint_dir, target_name)
-        should_update_best = save_best and self.runner.is_best
-        reliable = history_alias is not None or should_update_best or normalized_name != "latest"
+            history_alias = history_alias.removesuffix(".pth")
+        target_name = self._build_target_name(history_alias or name)
+        if target_name is None:
+            return None
 
         aliases = ["latest"]
         if history_alias is not None:
             aliases.append(history_alias)
-        if normalized_name == "best":
+        aliases.append(name)
+        if update_best:
             aliases.append("best")
-        elif normalized_name != "latest":
-            aliases.append(normalized_name)
-
-        pointers = _PendingPointers(
-            checkpoint_id=checkpoint_id,
+        return _PendingPointers(
+            checkpoint_id=os.path.join(self.runner.workspace.checkpoint_dir, target_name),
             target_name=target_name,
             aliases=tuple(dict.fromkeys(aliases)),
-            update_best=should_update_best,
-            track_for_retention=history_alias is not None or normalized_name == "latest",
+            track_for_retention=history_alias is not None or name == "latest",
+            history_alias=history_alias,
         )
-        return pointers, reliable
 
-    def _build_target_name(self, base_name: str) -> str:
+    def _refresh_save_sequence(self) -> None:
+        # A resumed save can repeat the same step and alias. Continue past
+        # every existing generation, including targets still held by best.
+        with self._lock, suppress(FileNotFoundError), os.scandir(self.runner.workspace.checkpoint_dir) as targets:
+            for target in targets:
+                match = re.search(r"-g[0-9]{12,}-q([0-9]{6,})$", target.name)
+                if match and target.is_dir():
+                    self._save_sequence = max(self._save_sequence, int(match[1]))
+
+    def _build_target_name(self, base_name: str) -> str | None:
+        # A second manager can publish after initialization or resume. Reserve
+        # each directory atomically before submitting work to DCP, which would
+        # otherwise overwrite a live generation. All ranks use the same choice.
+        distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        decision: list[Any] = [None, None]
         with self._lock:
-            self._save_sequence += 1
-            save_sequence = self._save_sequence
-        global_step = self.runner.train_state.global_step
-        return f"{base_name}-g{global_step:012d}-q{save_sequence:06d}"
+            if not distributed or dist.get_rank() == 0:
+                while True:
+                    self._save_sequence += 1
+                    target = f"{base_name}-g{self.runner.train_state.global_step:012d}-q{self._save_sequence:06d}"
+                    decision[0] = target
+                    if not self._should_save_full_checkpoint():
+                        break
+                    try:
+                        os.makedirs(os.path.join(self.runner.workspace.checkpoint_dir, target))
+                    except FileExistsError:
+                        continue
+                    except OSError as exc:
+                        decision[1] = exc
+                    break
+            if distributed:
+                dist.broadcast_object_list(decision, src=0)
+        target, error = decision
+        if error is not None:
+            self.record_checkpoint_failure(error, target=target)
+            self.raise_checkpoint_error_if_requested()
+            return None
+        return target
 
-    def _save_task(self, task: TorchDistributedCheckpointTask, *, apply_pointers: bool = True) -> None:
-        dcp.save(task.state, checkpoint_id=task.checkpoint_id, no_dist=task.no_dist)
-        if task.write_runner_config:
-            try:
-                self._write_runner_config(task.checkpoint_id)
-            except Exception:
-                self.purge_unpublished_checkpoint(task)
-                raise
-        if apply_pointers and self._is_io_rank():
-            self.apply_pointer_updates(task.pointers)
-
-    def _write_runner_config(self, checkpoint_id: str) -> None:
+    def _write_runner_config(self, task: TorchDistributedCheckpointTask) -> None:
         if not self._is_io_rank():
             return
-        if not os.path.isdir(checkpoint_id):
+        if not os.path.isdir(task.checkpoint_id):
             return
-        config = self.runner.config
-        if not isinstance(config, RunnerConfig):
-            config = RunnerConfig(config)
-        config.yaml(os.path.join(checkpoint_id, "runner.yaml"))
+        RunnerConfig(task.state["runner"]).yaml(os.path.join(task.checkpoint_id, "runner.yaml"))
 
     def _start_async_task_locked(self, task: TorchDistributedCheckpointTask) -> Future | None:
         save_kwargs: dict[str, Any] = {
@@ -1010,7 +929,7 @@ class TorchDistributedCheckpointManager(CheckpointManager):
                 )
             if process_group is not None:
                 save_kwargs["process_group"] = process_group
-        if task.async_mode == "async_with_pinned_mem" and self._pinned_memory_async_staging:
+        if task.async_mode == "async_with_pinned_mem" and DCP_PINNED_MEMORY_STAGING_AVAILABLE:
             save_kwargs["async_checkpointer_type"] = AsyncCheckpointerType.PROCESS
             if self._stager is None:
                 self._stager = DefaultStager(StagingOptions(True, True, True, True))
@@ -1030,11 +949,11 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         )
         with context:
             response = dcp.async_save(dict(task.state), **save_kwargs)
-        future = self._as_future(response)
-        if future is None:
+        future = response if isinstance(response, Future) else getattr(response, "upload_completion", None)
+        if not isinstance(future, Future):
             raise RuntimeError("dcp.async_save did not return a Future-compatible handle")
-        self._staging_future = self._as_staging_future(response) if task.async_mode == "async_with_pinned_mem" else None
-        diagnostics = getattr(self.runner, "diagnostics", None)
+        staging = getattr(response, "staging_completion", None)
+        self._staging_future = staging if isinstance(staging, Future) else None
         if diagnostics is not None:
             diagnostics.track_future(future, "checkpoint.upload", context=saved_context, target=task.checkpoint_id)
             if self._staging_future is not None:
@@ -1044,32 +963,12 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         return future
 
     def apply_pointer_updates(self, pointers: _PendingPointers) -> None:
-        published_aliases: list[str] = []
-        for alias in pointers.aliases:
+        for index, alias in enumerate(pointers.aliases):
             try:
-                self._write_pointer(alias, pointers.target_name)
+                self._pointer_store.write(alias, pointers.target_name)
             except Exception as exc:
-                raise _PointerUpdateError(
-                    alias,
-                    pointers.target_name,
-                    tuple(published_aliases),
-                    exc,
-                ) from exc
-            published_aliases.append(alias)
-
-        if pointers.update_best and "best" not in published_aliases:
-            try:
-                self._write_pointer("best", pointers.target_name)
-            except Exception as exc:
-                raise _PointerUpdateError(
-                    "best",
-                    pointers.target_name,
-                    tuple(published_aliases),
-                    exc,
-                ) from exc
-            published_aliases.append("best")
-
-        self._record_published_pointer_target(pointers, tuple(published_aliases))
+                raise _PointerUpdateError(alias, pointers.target_name, pointers.aliases[:index], exc) from exc
+        self._record_published_pointer_target(pointers, pointers.aliases)
 
     def _record_published_pointer_target(
         self,
@@ -1078,20 +977,23 @@ class TorchDistributedCheckpointManager(CheckpointManager):
         *,
         emit: bool = True,
     ) -> None:
-        if pointers.track_for_retention:
-            self._record_retained_target(pointers.target_name)
+        if self._keep_latest_k and pointers.track_for_retention:
+            self._record_retained_target(pointers, aliases)
         self.record_checkpoint_success(target=pointers.target_name, aliases=aliases, emit=emit)
 
-    def _record_retained_target(self, target_name: str) -> None:
-        to_delete = self._record_retention_entry(
-            self._retention_history,
-            target_name,
-            protected_entries=(self.read_pointer("latest"), self.read_pointer("best")),
-        )
-        for stale_target in to_delete:
-            self._remove_stale_history_pointers(stale_target)
-            self._enqueue_purge_target(stale_target)
-
-    def _enqueue_purge_target(self, target_name: str) -> None:
-        path = os.path.join(self.runner.workspace.checkpoint_dir, target_name)
-        self.enqueue_purge_path(path)
+    def _record_retained_target(self, pointers: _PendingPointers, aliases: tuple[str, ...]) -> None:
+        # Only completed epochs/steps consume the history budget. A replacement
+        # of the same alias or a forced latest write must not evict another row.
+        previous = set(self._retention_targets.values())
+        for alias in aliases:
+            if alias in ("latest", "best", pointers.history_alias):
+                self._retention_targets[alias] = pointers.target_name
+        if pointers.history_alias is not None and pointers.history_alias in aliases:
+            for expired in self.record_retained_checkpoint(pointers.history_alias):
+                self._retention_targets.pop(expired)
+                with suppress(OSError):
+                    os.remove(self._pointer_store.path(expired))
+        for stale_target in previous.difference(self._retention_targets.values()):
+            self._pointer_store.remove_stale_history_pointers(stale_target)
+            if not self.is_target_published(stale_target):
+                self.enqueue_purge_path(os.path.join(self.runner.workspace.checkpoint_dir, stale_target))
