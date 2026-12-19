@@ -3507,7 +3507,10 @@ def _packed_batch_slice(
         element_shapes=sliced_shapes,
         validate=False,
     )
-    return result if raw_output else result._packed_like_unchecked(values, reuse_wrapper=True)
+    if not raw_output:
+        result = result._packed_like_unchecked(values, reuse_wrapper=True)
+    result._gathered_subset = source._gathered_subset
+    return result
 
 
 def _packed_static_slice(source: NestedTensor, dim_adj: int, start: int, length: int) -> NestedTensor:
