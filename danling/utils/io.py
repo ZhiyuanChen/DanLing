@@ -71,6 +71,17 @@ SQL = ("sql",)
 PANDAS_SUPPORTED = sum([JSON, YAML, CSV, PANDAS, PARQUET, PICKLE, H5, EXCEL, XML, SQL], ())
 
 
+def _save_npz(path: str, arrays: tuple, named: dict) -> None:
+    # Older NumPy versions treat allow_pickle as an array name. Check it before
+    # writing, so a refused archive leaves no partial file behind.
+    if not named.pop("allow_pickle", True) and any(
+        numpy.asanyarray(array).dtype.hasobject for array in (*arrays, *named.values())
+    ):
+        raise ValueError("Object arrays cannot be saved when allow_pickle=False")
+    with open(path, "wb") as stream:
+        numpy.savez(stream, *arrays, **named)
+
+
 def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     r"""
     Save an object using the backend selected by its filename extension.
@@ -78,7 +89,7 @@ def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     NumPy suffixes are case-insensitive and write to the exact requested path.
     ``.npy`` and ``.numpy`` use NPY encoding. ``.npz`` uses ``numpy.savez``:
     ``obj`` is stored as ``arr_0``, additional positional arrays as ``arr_1``,
-    ``arr_2``, etc., and keyword arguments follow NumPy's native contract.
+    ``arr_2``, etc. Set ``allow_pickle=False`` to reject arrays requiring pickle.
 
     Args:
         obj: Object accepted by the selected backend.
@@ -98,10 +109,10 @@ def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     elif extension in NUMPY:
         if not NUMPY_AVAILABLE:
             raise ImportError(f"Trying to save {obj} to {file!r} but numpy is not installed.")
-        with open(path, "wb") as array_file:
-            if extension == "npz":
-                numpy.savez(array_file, obj, *args, **kwargs)
-            else:
+        if extension == "npz":
+            _save_npz(path, (obj, *args), kwargs)
+        else:
+            with open(path, "wb") as array_file:
                 numpy.save(array_file, obj, *args, **kwargs)
     elif extension in PANDAS:
         if not PANDAS_AVAILABLE:

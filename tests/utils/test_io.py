@@ -64,6 +64,18 @@ class TestIO:
             np.testing.assert_array_equal(archive["arr_1"], second, strict=True)
             np.testing.assert_array_equal(archive["named"], named, strict=True)
 
+    def test_npz_pickle(self, tmp_path):
+        path = tmp_path / "objects.npz"
+        objects = np.array([{"key": 3}])
+        with pytest.raises(ValueError, match="allow_pickle=False"):
+            save([1], path, named=objects, allow_pickle=False)
+        assert not path.exists()
+
+        save(objects, path, allow_pickle=True)
+        with load(path, allow_pickle=True) as archive:
+            assert archive.files == ["arr_0"]
+            np.testing.assert_array_equal(archive["arr_0"], objects)
+
     def test_archive(self, tmp_path):
         path = tmp_path / "values.NPZ"
         value = np.array([1.5, 2.5], dtype=np.float32)
