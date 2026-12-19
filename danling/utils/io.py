@@ -51,7 +51,7 @@ except ImportError:
     PANDAS_AVAILABLE = False
 
 try:
-    import pyarrow
+    import pyarrow.parquet
 
     PYARROW_AVAILABLE = True
 except ImportError:
@@ -129,7 +129,7 @@ def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
             raise ImportError(f"Trying to save {obj} to {file!r} but pandas is not installed.")
         pandas.to_pickle(obj, path, *args, **kwargs)
     elif extension in PARQUET:
-        if isinstance(obj, pandas.DataFrame):
+        if PANDAS_AVAILABLE and isinstance(obj, pandas.DataFrame):
             obj.to_parquet(path, *args, **kwargs)
         elif not PYARROW_AVAILABLE:
             raise ImportError(f"Trying to save {obj} to {file!r} but pyarrow is not installed.")
@@ -257,5 +257,5 @@ def is_json_serializable(obj: Any) -> bool:
     try:
         json.dumps(obj)
         return True
-    except (TypeError, OverflowError):
+    except (TypeError, ValueError, OverflowError):
         return False
