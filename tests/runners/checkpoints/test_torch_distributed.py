@@ -19,7 +19,9 @@
 
 from __future__ import annotations
 
+import pickle
 from copy import deepcopy
+from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple
 
@@ -189,6 +191,16 @@ def test_legacy_evaluation_progress(tmp_path, with_results):
     finally:
         source.close()
         restored.close()
+
+
+def test_legacy_split_statistics(tmp_path):
+    progress = {"meters": {"loss": {"sum": 42.0, "count": 7}}, "loss_reduction": "mean"}
+    buffer = BytesIO()
+    torch.save(progress, buffer)
+    local = pickle.dumps({"train_progress": buffer.getvalue()})
+    dcp.save({"rank_local": {"0": local}}, checkpoint_id=tmp_path, no_dist=True)
+    restored = TorchDistributedCheckpointManager.load_rank_local_state({}, str(tmp_path))
+    assert restored["train_progress"] == progress
 
 
 @pytest.mark.parametrize("optimizer_cls", [torch.optim.Adam, torch.optim.AdamW, torch.optim.SGD])

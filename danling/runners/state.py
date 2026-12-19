@@ -24,17 +24,6 @@ from typing import Any, Mapping
 
 from danling.runners.config import RunnerConfig
 
-try:
-    from torch.distributed.checkpoint.stateful import Stateful as _StatefulBase
-except ImportError:
-
-    class _StatefulBase:  # type: ignore[no-redef]
-        def state_dict(self) -> dict[str, Any]:
-            raise NotImplementedError
-
-        def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-            raise NotImplementedError
-
 
 def _load_fields(target: Any, state_dict: Mapping[str, Any]) -> None:
     """Update dataclass fields from a partial state mapping.
@@ -58,7 +47,13 @@ class RunnerTrainState:
             accumulation windows that have not yet flushed.
         epoch: Current epoch index. In epoch mode this is the loop index; in
             step mode it counts outer split-round passes.
+        epoch_start_step: Global step at the start of the unfinished round.
+        active_split: Split whose local meters and loader position are live.
+        split_exhausted: EOF has been observed and the split awaits settlement.
+        early_stop_counter: Consecutive completed epochs without improvement.
         sampler_epochs: Actual loader-pass epoch for each step-mode split.
+        sampler_offsets: Number of batches consumed in each active loader pass.
+        empty_passes: Consecutive ends of input since the last optimizer update.
         step_mode_split_index: Split to continue after an interrupted step round.
         step_mode_target: Existing optimizer-step target for that split.
         last_evaluation_step: Last global step with a complete periodic validation.
@@ -67,10 +62,20 @@ class RunnerTrainState:
     global_step: int = 0
     micro_step: int = 0
     epoch: int = 0
+    epoch_start_step: int | None = None
+    active_split: str | None = None
+    split_exhausted: bool = False
+    early_stop_counter: int = 0
     sampler_epochs: dict[str, int] = field(default_factory=dict)
+    sampler_offsets: dict[str, int] = field(default_factory=dict)
+    empty_passes: int = 0
     step_mode_split_index: int = 0
     step_mode_target: int = 0
     last_evaluation_step: int | None = None
+
+    @property
+    def epoch_in_progress(self) -> bool:
+        return self.epoch_start_step is not None or self.active_split is not None
 
     def state_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -120,19 +125,14 @@ class RunnerRNGState:
     def state_dict(self) -> dict[str, Any]:
         # Shallow construction (not `asdict`): RNG payloads include torch tensors,
         # numpy arrays, and tuples that we must surface by reference, not deep-copy.
-        return {
-            "python": self.python,
-            "numpy": self.numpy,
-            "torch_cpu": self.torch_cpu,
-            "torch_cuda": self.torch_cuda,
-        }
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         _load_fields(self, state_dict)
 
 
 @dataclass
-class RunnerState(_StatefulBase):
+class RunnerState:
     """
     Checkpointable state container for a runner instance.
 

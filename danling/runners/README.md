@@ -77,8 +77,8 @@ Execution API stubs in `BaseRunner` (all overridable):
 Step-mode semantics:
 
 - `train` dispatches to `train_steps` when `epochs` is unset (`is_step_mode=True`).
-- `TorchRunner` keeps epoch-mode and step-mode loops separate on purpose to keep control flow local and
-  override points explicit.
+- Epoch and step budgets share the same accumulation and split execution.
+  Step mode can consume several loader passes to reach its update target.
 - `evaluate_steps(split, steps=None)` is always bounded-step evaluation.
   When `steps` is omitted, it defaults to `max(steps_budget // 20, 1)`.
 
@@ -243,14 +243,25 @@ Full-state checkpoints include split-keyed dataloader progress under the top-lev
 
 - `TorchRunner.build_dataloaders()` uses `StatefulDataLoader` for datasets that have not already been materialized.
 - User-provided dataloaders participate when they implement `state_dict()` and `load_state_dict()`.
-- Non-stateful dataloaders are skipped rather than wrapped or special-cased.
+- A sequence such as a list can resume from a saved batch offset. Other custom
+  loaders must provide restorable state for mid-pass recovery.
 - `BaseRunner.load_checkpoint()` restores dataloaders after model/EMA/optimizer/scheduler state.
 - DCP stores RNG, dataloader and FT state under rank-specific keys, retaining the public payload shape when loaded.
 - With TorchFT enabled, each replica's local checkpoint takes precedence for its dataloader, RNG and Manager state.
 - `ParallelRunner` middle-stage proxy loaders save their placeholder cursor along with the underlying loader state.
 
-Step-mode checkpoints retain the active split target and each split's sampler
-epoch. A graceful SIGTERM waits until the current accumulation window finishes,
+A full checkpoint records the active split, any observed end of input,
+completed splits, local loss and metric accumulators, and early stopping
+progress. A restored partial final window can finish its split without
+opening the loader again. Step-mode checkpoints also retain the split target
+and sampler epoch. Checkpoints with consumed loaders and no split progress
+cannot establish the next action. Use `load_pretrained` for weights only.
+
+Queued asynchronous writes freeze the payload before returning. A published
+history entry names a completed epoch or step. A shutdown save refreshes
+`latest` without claiming that a partial epoch finished.
+
+A graceful SIGTERM waits until the current accumulation window finishes,
 before fetching another batch, then saves and drains checkpoint I/O. A second
 SIGTERM exits immediately. Custom loops can override `can_checkpoint_for_shutdown()`
 to declare their own consistent data/update boundary.

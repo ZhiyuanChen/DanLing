@@ -300,6 +300,29 @@ class GlobalMetrics:
         self._cache.clear()
         return self
 
+    def state_dict(self) -> dict[str, Any]:
+        """Save local observations only. A fresh sync rebuilds the distributed view."""
+        artifacts = {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in vars(self._artifacts).items()
+            if key not in ("pending_preds", "pending_targets")
+        }
+        return {"artifacts": artifacts, "n": self._local_n, "count": self._local_count}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Resume aggregation with the collector's configured metric functions."""
+        self.reset()
+        artifacts = {}
+        for key, value in state["artifacts"].items():
+            if isinstance(value, list):
+                value = [tensor.to(self.device) for tensor in value]
+            elif isinstance(value, Tensor):
+                value = value.to(self.device)
+            artifacts[key] = value
+        self._artifacts = _ArtifactState(**artifacts)
+        self._local_n = state["n"]
+        self._local_count = state["count"]
+
     # Public reductions
     def value(self) -> RoundDict:
         state = self._last_state()
