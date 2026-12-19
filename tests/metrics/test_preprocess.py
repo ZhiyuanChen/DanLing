@@ -213,6 +213,17 @@ class TestBinaryPreprocess:
 
 
 class TestMulticlassPreprocess:
+    @pytest.mark.parametrize("batch_first", [True, False])
+    def test_padded_targets(self, batch_first):
+        target = torch.tensor([[1, 0, 2], [2, 0, -100]])
+        labels = [target[0], target[1, :2]]
+        scores = [torch.nn.functional.one_hot(part, 3).float() for part in labels]
+        if not batch_first:
+            target = target.T
+        predictions = NestedTensor(scores, batch_first=batch_first)
+        actual = preprocess_multiclass(predictions, target, num_classes=3)
+        torch.testing.assert_close(actual, (torch.cat(scores), torch.cat(labels)))
+
     def test_probabilities(self):
         inputs = torch.tensor([[0.1, 0.7, 0.2], [0.3, 0.3, 0.4], [0.6, 0.3, 0.1]])
         targets = torch.tensor([1, 2, 0])

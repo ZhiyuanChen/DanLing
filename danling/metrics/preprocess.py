@@ -264,6 +264,10 @@ def preprocess_multiclass(
                 raise ValueError("The class axis must have num_classes entries")
             if axis != parts[0].ndim - 1:
                 input = NestedTensor([part.movedim(axis, -1) for part in parts], batch_first=input.batch_first)
+        if not isinstance(target, NestedTensor) and target.ndim == input.ndim - 1:
+            # Labels follow the observation axes, excluding the class scores.
+            class_axis = 0 if input.ndim == 2 and not input.batch_first else -1
+            target = input.select(class_axis, 0).nested_like(target, strict=False)
     elif input.ndim == target.ndim + 1:
         candidates = [
             axis
