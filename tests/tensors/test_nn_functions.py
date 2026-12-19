@@ -2874,6 +2874,12 @@ class TestNormalizeFunction:
 
 class TestOneHot:
 
+    def test_scalar_batch_second(self, device):
+        labels = torch.tensor([0, 2], device=device)
+        source = NT(labels.unbind(), batch_first=False)
+        actual = F.one_hot(source, num_classes=3)
+        torch.testing.assert_close(actual.tensor, F.one_hot(labels, num_classes=3).T)
+
     @pytest.mark.parametrize("backend", ("aot_eager", "inductor"))
     @pytest.mark.parametrize(
         "ragged_dims,relative",
