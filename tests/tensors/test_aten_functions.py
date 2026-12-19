@@ -111,6 +111,11 @@ class TestClone:
 
 class TestConstantPadding:
 
+    def test_zero_padding(self, device):
+        source = NT([torch.ones(n, device=device) for n in (3, 5)])
+        torch.ops.aten.constant_pad_nd.default(source, (0, 0)).zero_()
+        torch.testing.assert_close(source.values(), torch.ones(8, device=device))
+
     @pytest.mark.parametrize("pad", [(1, 2), (-1, -2)])
     @pytest.mark.parametrize("layout", ["ragged", "permuted_static", "static"])
     def test_values_and_gradients(self, device, pad, layout):

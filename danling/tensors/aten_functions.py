@@ -10735,7 +10735,7 @@ def _constant_pad_packed_variable_last_dim(source: NestedTensor, pad: tuple[int,
     if (left < 0 or right < 0) and len(source):
         return None
     if left == 0 and right == 0:
-        return source
+        return source.clone()
 
     rank = source._physical_shape.size(1)
     if rank < 1:

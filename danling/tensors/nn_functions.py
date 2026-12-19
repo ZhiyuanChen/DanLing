@@ -3126,7 +3126,7 @@ def _pad_packed_variable_last_dim(input: NestedTensor, pad: tuple[int, ...], val
         return None
     left, right = int(pad[0]), int(pad[1])
     if left == 0 and right == 0:
-        return input
+        return input.clone()
     rank = input._physical_shape.size(1)
     target_dim = rank - 1
 
