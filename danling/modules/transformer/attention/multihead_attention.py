@@ -25,6 +25,36 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 
+def _additive_mask(mask: Tensor, dtype: torch.dtype) -> Tensor:
+    if mask.dtype == torch.bool:
+        return torch.zeros_like(mask, dtype=dtype).masked_fill_(mask, float("-inf"))
+    if not mask.is_floating_point():
+        raise ValueError(f"Expected a float or bool attention mask, got {mask.dtype}.")
+    return mask
+
+
+def _merge_masks(
+    attn_mask: Optional[Tensor],
+    key_padding_mask: Optional[Tensor],
+    batch_size: int,
+    num_heads: int,
+    source_len: int,
+    dtype: torch.dtype,
+) -> Optional[Tensor]:
+    if attn_mask is not None:
+        attn_mask = _additive_mask(attn_mask, dtype)
+    if key_padding_mask is None:
+        return attn_mask
+    if key_padding_mask.shape != (batch_size, source_len):
+        raise ValueError(
+            f"key_padding_mask should have shape {(batch_size, source_len)}, but got {key_padding_mask.shape}"
+        )
+    padding = _additive_mask(key_padding_mask, dtype)
+    padding = padding.view(batch_size, 1, 1, source_len).expand(-1, num_heads, -1, -1)
+    padding = padding.reshape(batch_size * num_heads, 1, source_len)
+    return padding if attn_mask is None else attn_mask + padding
+
+
 class MultiHeadAttention(nn.Module):
     bias_k: Optional[Tensor]
     bias_v: Optional[Tensor]
@@ -185,29 +215,7 @@ class MultiHeadAttention(nn.Module):
         # update source sequence length after adjustments
         source_len = k.shape[1]
 
-        # merge key padding and attention masks
-        if key_padding_mask is not None:
-            if key_padding_mask.shape != (batch_size, source_len):
-                raise ValueError(
-                    f"key_padding_mask should have shape {(batch_size, source_len)}, but got {key_padding_mask.shape}"
-                )
-            key_padding_mask = (
-                key_padding_mask.view(batch_size, 1, 1, source_len)
-                .expand(-1, self.num_heads, -1, -1)
-                .reshape(batch_size * self.num_heads, 1, source_len)
-            )
-            if attn_mask is None:
-                attn_mask = key_padding_mask
-            elif attn_mask.dtype == torch.bool:
-                attn_mask = attn_mask.logical_or(key_padding_mask)
-            else:
-                attn_mask = attn_mask.masked_fill(key_padding_mask, float("-inf"))
-
-        # convert mask to float
-        if attn_mask is not None and attn_mask.dtype == torch.bool:
-            new_attn_mask = torch.zeros_like(attn_mask, dtype=torch.float)
-            new_attn_mask.masked_fill_(attn_mask, float("-inf"))
-            attn_mask = new_attn_mask
+        attn_mask = _merge_masks(attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype)
 
         # (deep breath) calculate attention and out projection
         attn_output, attn_output_weights = self.attention(q, k, v, attn_bias, attn_mask)

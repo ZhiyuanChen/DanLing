@@ -47,6 +47,17 @@ class TestSimpleAttention:
         assert output.shape == value.shape
         assert query.grad is not None and memory.grad is not None
 
+    @pytest.mark.parametrize("dtype", [torch.bool, torch.float32])
+    def test_neutral_mask(self, dtype):
+        attention = SimpleAttention(embed_dim=4, num_heads=2)
+        x = torch.randn(1, 2, 4)
+        padding = torch.tensor([[0.0, -1.0]])
+        expected = attention(x, x, x, key_padding_mask=padding, need_weights=True)
+        actual = attention(
+            x, x, x, attn_mask=torch.zeros(2, 2, dtype=dtype), key_padding_mask=padding, need_weights=True
+        )
+        torch.testing.assert_close(actual, expected)
+
     def test_heads(self):
         with pytest.raises(ValueError, match="not divisible"):
             SimpleAttention(embed_dim=10, num_heads=3)

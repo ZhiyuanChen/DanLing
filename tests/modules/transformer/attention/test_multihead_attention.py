@@ -47,6 +47,23 @@ class TestMultiHeadAttention:
         assert output.shape == value.shape
         assert query.grad is not None and memory.grad is not None
 
+    @pytest.mark.parametrize("boolean", [False, True])
+    def test_additive_padding(self, boolean):
+        attention = MultiHeadAttention(embed_dim=4, num_heads=2, bias=False).double()
+        query = torch.zeros(1, 1, 4, dtype=torch.double)
+        memory = torch.randn(1, 3, 4, dtype=torch.double)
+        padding = torch.tensor([[0.0, -1.0, 0.0]], dtype=torch.double, requires_grad=True)
+        mask = torch.tensor([[False, False, True]]) if boolean else torch.tensor([[0.0, 0.5, -0.5]])
+        _, weights = attention(query, memory, memory, attn_mask=mask, key_padding_mask=padding, need_weights=True)
+
+        bias = padding.new_tensor([0.0, 0.0, -torch.inf] if boolean else [0.0, 0.5, -0.5])
+        expected = (padding + bias).softmax(-1).expand_as(weights)
+        torch.testing.assert_close(weights, expected)
+        probe = torch.randn_like(weights)
+        torch.testing.assert_close(
+            torch.autograd.grad(weights, padding, probe), torch.autograd.grad(expected, padding, probe)
+        )
+
     def test_heads(self):
         with pytest.raises(ValueError, match="not divisible"):
             MultiHeadAttention(embed_dim=10, num_heads=3)
