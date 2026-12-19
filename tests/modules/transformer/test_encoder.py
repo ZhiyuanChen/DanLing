@@ -48,6 +48,22 @@ class TestEncoderLayer:
 
 
 class TestEncoder:
+    def test_left_padding(self, encoder_layer):
+        encoder = TransformerEncoder(encoder_layer, num_layers=2)
+        inputs = torch.randn(1, 3, 8, requires_grad=True)
+        causal = torch.ones(3, 3, dtype=torch.bool).triu(1)
+        padding = torch.tensor([[True, False, False]])
+        output, weights = encoder(inputs, attn_mask=causal, key_padding_mask=padding, need_weights=True)
+        expected, _ = encoder(inputs[:, 1:], attn_mask=causal[1:, 1:])
+
+        torch.testing.assert_close(weights[..., 0, :], torch.zeros_like(weights[..., 0, :]))
+        torch.testing.assert_close(output[:, 1:], expected)
+        targets = (inputs, *encoder.parameters())
+        probe = torch.randn_like(expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(output[:, 1:], targets, probe), torch.autograd.grad(expected, targets, probe)
+        )
+
     @pytest.mark.parametrize("need_weights", [False, True])
     def test_checkpoint_frozen_inputs(self, need_weights):
         encoder = TransformerEncoder(TransformerEncoderLayer(8, 2), num_layers=2)

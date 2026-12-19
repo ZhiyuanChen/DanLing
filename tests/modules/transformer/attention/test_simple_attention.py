@@ -47,6 +47,44 @@ class TestSimpleAttention:
         assert output.shape == value.shape
         assert query.grad is not None and memory.grad is not None
 
+    @pytest.mark.parametrize("dtype", [torch.bool, torch.float32])
+    def test_neutral_mask(self, dtype):
+        attention = SimpleAttention(embed_dim=4, num_heads=2)
+        x = torch.randn(1, 2, 4)
+        padding = torch.tensor([[0.0, -1.0]])
+        expected = attention(x, x, x, key_padding_mask=padding, need_weights=True)
+        actual = attention(
+            x, x, x, attn_mask=torch.zeros(2, 2, dtype=dtype), key_padding_mask=padding, need_weights=True
+        )
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("hard_padding", [True, False])
+    @pytest.mark.parametrize("additive", [True, False])
+    def test_masked_bias(self, hard_padding, additive):
+        attention = SimpleAttention(4, 2)
+        query, memory = torch.randn(1, 1, 4), torch.randn(1, 2, 4)
+        bias = torch.tensor([[0.0, torch.inf]], requires_grad=True)
+        hard = torch.tensor([[0.0, -torch.inf]]) if additive else torch.tensor([[False, True]])
+        mask, padding = (bias, hard) if hard_padding else (hard, bias)
+        output, weights = attention(query, memory, memory, attn_mask=mask, key_padding_mask=padding, need_weights=True)
+        expected, _ = attention(query, memory[:, :1], memory[:, :1])
+        torch.testing.assert_close(output, expected)
+        torch.testing.assert_close(weights, weights.new_tensor([1.0, 0.0]).expand_as(weights))
+        torch.testing.assert_close(torch.autograd.grad(output.sum(), bias)[0], torch.zeros_like(bias))
+
     def test_heads(self):
         with pytest.raises(ValueError, match="not divisible"):
             SimpleAttention(embed_dim=10, num_heads=3)
+
+    def test_mask_overflow(self, device):
+        attention = SimpleAttention(4, 2, bias=False).to(device=device, dtype=torch.float16)
+        query = torch.zeros(1, 1, 4, device=device, dtype=torch.float16)
+        memory = torch.randn(1, 2, 4, device=device, dtype=torch.float16)
+        padding = query.new_tensor([[0, 32000]], requires_grad=True)
+        mask = torch.full_like(padding, 40000)
+        output, weights = attention(
+            query, memory, memory, attn_bias=-mask, attn_mask=mask, key_padding_mask=padding, need_weights=True
+        )
+        expected = attention(query, memory, memory, key_padding_mask=padding, need_weights=True)
+        torch.testing.assert_close((output, weights), expected)
+        torch.testing.assert_close(torch.autograd.grad(output.sum(), padding)[0], torch.zeros_like(padding))

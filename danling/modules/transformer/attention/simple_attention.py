@@ -24,6 +24,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from .multihead_attention import _attention_weights, _merge_masks
+
 
 class SimpleAttention(nn.Module):
     def __init__(
@@ -116,29 +118,9 @@ class SimpleAttention(nn.Module):
         k = k.reshape(-1, batch_size * self.num_heads, self.head_dim).transpose(0, 1)
         v = v.reshape(-1, batch_size * self.num_heads, self.head_dim).transpose(0, 1)
 
-        # merge key padding and attention masks
-        if key_padding_mask is not None:
-            if key_padding_mask.shape != (batch_size, source_len):
-                raise ValueError(
-                    f"key_padding_mask should have shape {(batch_size, source_len)}, but got {key_padding_mask.shape}"
-                )
-            key_padding_mask = (
-                key_padding_mask.view(batch_size, 1, 1, source_len)
-                .expand(-1, self.num_heads, -1, -1)
-                .reshape(batch_size * self.num_heads, 1, source_len)
-            )
-            if attn_mask is None:
-                attn_mask = key_padding_mask
-            elif attn_mask.dtype == torch.bool:
-                attn_mask = attn_mask.logical_or(key_padding_mask)
-            else:
-                attn_mask = attn_mask.masked_fill(key_padding_mask, float("-inf"))
-
-        # convert mask to float
-        if attn_mask is not None and attn_mask.dtype == torch.bool:
-            new_attn_mask = torch.zeros_like(attn_mask, dtype=torch.float)
-            new_attn_mask.masked_fill_(attn_mask, float("-inf"))
-            attn_mask = new_attn_mask
+        attn_bias, attn_mask = _merge_masks(
+            attn_bias, attn_mask, key_padding_mask, batch_size, self.num_heads, source_len, q.dtype
+        )
 
         # (deep breath) calculate attention and out projection
         attn_output, attn_output_weights = self.attention(q, k, v, attn_bias, attn_mask)
@@ -184,11 +166,7 @@ class SimpleAttention(nn.Module):
         q = q * self.scaling
         # (B, Nt, E) x (B, E, Ns) -> (B, Nt, Ns)
         attn = torch.bmm(q, k.transpose(-2, -1))
-        if attn_bias is not None:
-            attn += attn_bias
-        if attn_mask is not None:
-            attn += attn_mask
-        attn = F.softmax(attn, dim=-1)
+        attn = _attention_weights(attn, attn_bias, attn_mask)
         attn = self.dropout(attn)
         # (B, Nt, Ns) x (B, Ns, E) -> (B, Nt, E)
         output = torch.bmm(attn, v)
