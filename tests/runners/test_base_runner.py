@@ -63,7 +63,7 @@ class _ToggleCloseCheckpointManager:
     "metric,mode,expected",
     [("loss", None, 2), ("accuracy", None, 9), ("custom_error", "min", 2), ("loss", "max", 9)],
 )
-def test_score_direction(tmp_path, metric, mode, expected, runner_factory):
+def test_score_direction(metric, mode, expected, runner_factory):
     score = {"split": "val", "metric": metric}
     if mode is not None:
         score["mode"] = mode
@@ -73,6 +73,23 @@ def test_score_direction(tmp_path, metric, mode, expected, runner_factory):
     assert runner.best_index == expected
     assert runner.best_result["index"] == expected
     assert runner.is_best is (expected == 9)
+
+
+def test_best_requires_current_score(runner_factory) -> None:
+    runner = runner_factory({"score.split": "val"})
+    runner.append_result({"train": {"loss": 1.0}}, index=2)
+    assert runner.best_result is None
+
+    runner.append_result({"val": {"loss": 0.5}}, index=3)
+    runner.save_result()
+    runner.append_result({"train": {"loss": 0.1}}, index=4)
+    runner.save_result()
+
+    assert runner.latest_score is None
+    assert not runner.is_best
+    assert runner.best_result["index"] == 3
+    best = Path(runner.workspace.dir) / "best.json"
+    assert json.loads(best.read_text(encoding="utf-8"))["index"] == 3
 
 
 def test_unsized_log_interval(runner_factory) -> None:

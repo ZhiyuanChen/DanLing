@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 from torch import Tensor
 
@@ -72,6 +72,15 @@ class MultiTaskMetrics(MultiTaskBase):
         **kwargs,
     ):
         super().__init__(*args, aggregate=aggregate, aggregate_weights=aggregate_weights, **kwargs)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Save each task's local metric accumulators."""
+        return {name: metrics.state_dict() for name, metrics in self.items()}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore statistics without replacing task definitions."""
+        for name, metrics in self.items():
+            metrics.load_state_dict(state[name])
 
     def update(  # type: ignore[override] # pylint: disable=W0221
         self,

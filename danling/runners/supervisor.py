@@ -273,7 +273,11 @@ class RunnerSupervisor:
         print(f"runner: received {signal_name}; saving checkpoint and exiting")
         self.write_heartbeat(status="terminating", event=signal_name)
         self.runner.prepare_for_shutdown_checkpoint()
-        self.runner.save_checkpoint(save_best=False, force=True)
+        self.runner._checkpoint_from_shutdown = True
+        try:
+            self.runner.save_checkpoint(save_best=False, force=True)
+        finally:
+            self.runner._checkpoint_from_shutdown = False
 
         drained = self.runner.close(timeout=self.runner.config.get("ckpt.wait_timeout_seconds"))
         if not drained:

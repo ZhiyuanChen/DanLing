@@ -1221,7 +1221,7 @@ class ParallelRunner(TorchRunner):
             scale_grads=False,
         )
 
-    def _evaluation_data_parallel_info(self) -> tuple[int, int]:
+    def _data_parallel_info(self) -> tuple[int, int]:
         return self.data_degree, self.data_rank
 
     def build_datasampler(self, dataset: Any, *, split: str, shuffle: bool) -> Any:

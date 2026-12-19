@@ -649,7 +649,12 @@ class CheckpointManager(ABC):
         """Return periodic history checkpoint name for the active train mode."""
 
         is_step_mode = self.runner.is_step_mode
-        if not is_step_mode and getattr(self.runner, "_checkpoint_from_evaluation", False):
+        if getattr(self.runner, "_checkpoint_from_shutdown", False):
+            return None
+        if not is_step_mode and (
+            getattr(self.runner, "_checkpoint_from_evaluation", False)
+            or getattr(self.runner.train_state, "epoch_in_progress", False)
+        ):
             return None
         history_index = self._history_index(epochs)
         if history_index is None:

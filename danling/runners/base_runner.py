@@ -127,6 +127,7 @@ class BaseRunner(metaclass=MetaRunner):
 
     results: RoundDict
     meters: AverageMeters
+    _evaluation_training_meters: tuple[AverageMeters, str | None] | None = None
     metrics: Any | None = None
     train_metrics: Any | None = None
     evaluate_metrics: Any | None = None
@@ -163,7 +164,8 @@ class BaseRunner(metaclass=MetaRunner):
         self.dataloaders = DataLoaderDict()
         self.results = RoundDict()
         self._epoch_results = RoundDict()
-        self._epoch_loss: tuple[str, str | None, float, float] | None = None
+        self._train_progress: Mapping[str, Any] | None = None
+        self._checkpoint_from_shutdown = False
         self.meters = AverageMeters()
         self.mode = RunnerMode.train
         self._run_start_time = None
@@ -295,16 +297,14 @@ class BaseRunner(metaclass=MetaRunner):
         if score_split is None:
             return None
 
+        metric = self.config.score.metric
         scores = FlatDict()
         for index, result in self.results.items():
             if score_split not in result:
                 continue
             split_result = result[score_split]
-            if not isinstance(split_result, Mapping):
-                continue
-            if self.config.score.metric not in split_result:
-                continue
-            scores[index] = split_result[self.config.score.metric]
+            if isinstance(split_result, Mapping) and metric in split_result:
+                scores[index] = split_result[metric]
 
         return scores or None
 
@@ -312,16 +312,15 @@ class BaseRunner(metaclass=MetaRunner):
     def best_index(self) -> int:
         """Best result index using explicit score direction or the legacy metric rule."""
 
-        if not self.scores:
+        scores = self.scores
+        if not scores:
             return 0
 
-        scores = self.scores
-        indices = list(scores.keys())
         mode = self.config.score.mode
         if mode is None:
             mode = "min" if self.config.score.metric == "loss" else "max"
         reducer = min if mode == "min" else max
-        return reducer(reversed(indices), key=scores.get)
+        return reducer(reversed(scores), key=scores.__getitem__)
 
     @property
     def latest_result(self) -> RoundDict | None:
@@ -330,46 +329,33 @@ class BaseRunner(metaclass=MetaRunner):
         if not self.results:
             return None
 
-        latest_index = next(reversed(self.results))
-        latest = self.results[latest_index]
-
-        ret = RoundDict(latest)
-        ret["index"] = latest_index
-        return ret
+        index = next(reversed(self.results))
+        return RoundDict(self.results[index], index=index)
 
     @property
     def best_result(self) -> RoundDict | None:
         """Best result row according to configured score metric."""
 
-        if not self.results:
+        if not self.scores:
             return None
 
-        best_index = self.best_index
-        best = self.results[best_index]
-
-        ret = RoundDict(best)
-        ret["index"] = best_index
-        return ret
+        index = self.best_index
+        return RoundDict(self.results[index], index=index)
 
     @property
     def latest_score(self) -> float | None:
-        """Latest scalar score."""
+        """Scalar score of the latest result, if available."""
 
-        scores = self.scores
-        if not scores:
+        if not self.results:
             return None
-
-        latest_index = next(reversed(scores))
-        return scores[latest_index]
+        return (self.scores or {}).get(next(reversed(self.results)))
 
     @property
     def best_score(self) -> float | None:
         """Best scalar score."""
 
-        if not self.scores:
-            return None
-
-        return self.scores[self.best_index]
+        scores = self.scores
+        return scores[self.best_index] if scores else None
 
     @property
     def _training_evaluation_enabled(self) -> bool:
@@ -387,40 +373,33 @@ class BaseRunner(metaclass=MetaRunner):
         in that case would trigger phantom "best" checkpoint copies.
         """
 
+        if not self.results:
+            return not self._training_evaluation_enabled
         if self._training_evaluation_enabled:
             step = self.train_state.global_step
-            if self.train_state.last_evaluation_step != step or step not in (self.scores or {}):
+            if self.train_state.last_evaluation_step != step or step != next(reversed(self.results)):
                 return False
-        if not self.results:
-            return True
 
         latest = self.latest_score
-        best = self.best_score
-        if latest is None or best is None:
+        if latest is None:
             return False
-        return abs(latest - best) < 1e-7
+        best = self.best_score
+        return best is not None and abs(latest - best) < 1e-7
+
+    @staticmethod
+    def _merge_metrics(meters: Mapping, metrics: Mapping) -> RoundDict:
+        merged = RoundDict(meters)
+        for key, value in metrics.items():
+            if isinstance(value, Mapping) and len(value) == 1:
+                value = next(iter(value.values()))
+            merged[key] = value
+        return merged
 
     def get_epoch_result(self) -> RoundDict:
-        meter_result = self.meters.average()
-        if self.metrics is None:
-            return RoundDict(meter_result)
-        merged = RoundDict(meter_result)
-        for key, value in self.metrics.average().items():
-            if isinstance(value, Mapping) and len(value) == 1:
-                value = next(iter(value.values()))
-            merged[key] = value
-        return merged
+        return self._merge_metrics(self.meters.average(), self.metrics.average() if self.metrics is not None else {})
 
     def get_step_result(self) -> RoundDict:
-        meter_result = self.meters.value()
-        if self.metrics is None:
-            return RoundDict(meter_result)
-        merged = RoundDict(meter_result)
-        for key, value in self.metrics.value().items():
-            if isinstance(value, Mapping) and len(value) == 1:
-                value = next(iter(value.values()))
-            merged[key] = value
-        return merged
+        return self._merge_metrics(self.meters.value(), self.metrics.value() if self.metrics is not None else {})
 
     def append_result(self, result: RoundDict | Mapping[str, Any], index: int | None = None) -> None:
         if index is None:
@@ -596,7 +575,7 @@ class BaseRunner(metaclass=MetaRunner):
         if self._run_start_time is not None:
             duration = perf_counter() - self._run_start_time
         latest = self.latest_result
-        best = self.best_result if self.scores else None
+        best = self.best_result
         fields: dict[str, Any] = {
             "status": status,
             "duration": duration,
@@ -840,31 +819,18 @@ class BaseRunner(metaclass=MetaRunner):
         wandb_config = self.config.wandb
         if "project" not in kwargs:
             kwargs["project"] = wandb_config.get("project") or self.workspace.lineage
-        if "entity" not in kwargs and wandb_config.get("entity") is not None:
-            kwargs["entity"] = wandb_config.entity
-        if "id" not in kwargs and wandb_config.get("id") is not None:
-            kwargs["id"] = wandb_config.id
         if "group" not in kwargs:
             kwargs["group"] = wandb_config.get("group") or self.workspace.experiment
         if "name" not in kwargs:
             kwargs["name"] = wandb_config.get("name") or self.id
-        if "notes" not in kwargs and wandb_config.get("notes") is not None:
-            kwargs["notes"] = wandb_config.notes
-        if "job_type" not in kwargs and wandb_config.get("job_type") is not None:
-            kwargs["job_type"] = wandb_config.job_type
         tags = wandb_config.get("tags")
         if "tags" not in kwargs and tags is not None:
             kwargs["tags"] = [tags] if isinstance(tags, str) else list(tags)
         if "dir" not in kwargs:
             kwargs["dir"] = wandb_config.get("dir") or self.workspace.dir
-        if "mode" not in kwargs and wandb_config.get("mode") is not None:
-            kwargs["mode"] = wandb_config.mode
-        if "resume" not in kwargs and wandb_config.get("resume") is not None:
-            kwargs["resume"] = wandb_config.resume
-        if "save_code" not in kwargs and wandb_config.get("save_code") is not None:
-            kwargs["save_code"] = wandb_config.save_code
-        if "sync_tensorboard" not in kwargs and wandb_config.get("sync_tensorboard") is not None:
-            kwargs["sync_tensorboard"] = wandb_config.sync_tensorboard
+        for key in ("entity", "id", "notes", "job_type", "mode", "resume", "save_code", "sync_tensorboard"):
+            if key not in kwargs and wandb_config.get(key) is not None:
+                kwargs[key] = wandb_config[key]
         if "config" not in kwargs:
             kwargs["config"] = self.config.dict()
 
@@ -918,11 +884,7 @@ class BaseRunner(metaclass=MetaRunner):
 
         self.config.seed = base_seed
 
-        process_seed = base_seed
-        if bias is None:
-            bias = self.rank
-        if bias:
-            process_seed += int(bias)
+        process_seed = base_seed + (self.rank if bias is None else int(bias))
 
         random.seed(process_seed)
         if np_random is not None:
@@ -1029,6 +991,23 @@ class BaseRunner(metaclass=MetaRunner):
     def _checkpoint_dataloader_state(self) -> Mapping[str, Any]:
         return self.dataloaders.state_dict()
 
+    def _checkpoint_meters(self) -> tuple[AverageMeters, str | None]:
+        return self._evaluation_training_meters or (self.meters, getattr(self, "_loss_reporting_reduction", None))
+
+    def _checkpoint_train_progress(self) -> Mapping[str, Any] | None:
+        """Snapshot only local statistics. Collectives belong to split completion."""
+        if self.train_state.active_split is None:
+            return None
+        if self._train_progress is not None:
+            return self._train_progress
+        meters, reduction = self._checkpoint_meters()
+        progress = {"meters": meters.state_dict(), "loss_reduction": reduction}
+        if self.train_metrics is not None:
+            if not callable(getattr(self.train_metrics, "state_dict", None)):
+                raise TypeError("mid-split checkpoints require train_metrics.state_dict() and load_state_dict()")
+            progress["metrics"] = self.train_metrics.state_dict()
+        return progress
+
     def state_dict(self, cls: type = dict) -> Mapping:
         """
         Build the backend-neutral runner checkpoint payload.
@@ -1049,8 +1028,8 @@ class BaseRunner(metaclass=MetaRunner):
             Mapping with `runner`, `state`, `results`, and `dataloaders` keys.
             `results` maps native row indices to complete result rows so a full
             resume retains model-selection history. During an epoch, `epoch_results`
-            records completed training splits and `epoch_loss` retains the
-            active split's local loss numerator and weight.
+            records completed splits and `train_progress` retains the active
+            split's local meters and metric accumulators.
 
         **Side effects:** snapshots Python and NumPy RNG state into
         `self.rng_state` before exporting.
@@ -1065,20 +1044,18 @@ class BaseRunner(metaclass=MetaRunner):
         self.rng_state.load_state_dict(self._checkpoint_rng_state())
 
         state = self.state.state_dict()
-        if cls is not dict:
-            state = cls(state)
-
         dataloader_state = self._checkpoint_dataloader_state()
         if cls is not dict:
+            state = cls(state)
             dataloader_state = cls(dataloader_state)
 
         payload = cls(runner=self.config.dict(), state=state, results=self.results.dict(), dataloaders=dataloader_state)
         epoch_results = getattr(self, "_epoch_results", None)
         if epoch_results:
             payload["epoch_results"] = epoch_results.dict()
-        epoch_loss = getattr(self, "_epoch_loss", None)
-        if epoch_loss is not None:
-            payload["epoch_loss"] = epoch_loss
+        progress = self._checkpoint_train_progress()
+        if progress is not None:
+            payload["train_progress"] = progress
         return payload
 
     def load_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
@@ -1134,26 +1111,26 @@ class BaseRunner(metaclass=MetaRunner):
                 )
 
         state_dict = checkpoint.get("state") or {}
-        self.state.load_state_dict(dict(state_dict))
+        train = state_dict.get("train", {})
+        if checkpoint.get("dataloaders") and train.get("global_step") and "active_split" not in train:
+            raise ValueError("Cannot resume dataloaders without split progress. Use load_pretrained for weights only.")
+        if train.get("active_split") is not None and "train_progress" not in checkpoint:
+            raise ValueError("Cannot resume an active split without its saved training statistics")
+        self.state.load_state_dict(state_dict)
         if "results" in checkpoint:
             results = checkpoint["results"]
             if not isinstance(results, Mapping):
                 raise ValueError("checkpoint results must be a mapping of row indices to result rows")
             self.results = RoundDict(results)
         self._epoch_results = RoundDict(checkpoint.get("epoch_results", {}))
-        self._epoch_loss = checkpoint.get("epoch_loss")
+        self._train_progress = checkpoint.get("train_progress")
 
         rng_state = state_dict.get("rng")
-        if isinstance(rng_state, Mapping) and "python" in rng_state and self.rng_state.python is not None:
-            random.setstate(self.rng_state.python)
-
-        if (
-            np_random is not None
-            and isinstance(rng_state, Mapping)
-            and "numpy" in rng_state
-            and self.rng_state.numpy is not None
-        ):
-            np_random.set_state(self.rng_state.numpy)
+        if isinstance(rng_state, Mapping):
+            if rng_state.get("python") is not None:
+                random.setstate(self.rng_state.python)
+            if np_random is not None and rng_state.get("numpy") is not None:
+                np_random.set_state(self.rng_state.numpy)
 
     def save_checkpoint(
         self,
@@ -1302,16 +1279,10 @@ class BaseRunner(metaclass=MetaRunner):
 
     @staticmethod
     def _require_checkpoint_component_state(component: str, state_dict: Any | None) -> Any:
-        component_labels = {
-            "ema": "EMA state",
-            "grad_scaler": "AMP grad scaler state",
-            "optimizer": "optimizer state",
-            "scheduler": "scheduler state",
-        }
         if state_dict is None:
-            component_label = component_labels.get(component, f"{component} state")
+            label = {"ema": "EMA", "grad_scaler": "AMP grad scaler"}.get(component, component)
             raise ValueError(
-                f"cannot restore {component}: checkpoint has no {component_label}\n"
+                f"cannot restore {component}: checkpoint has no {label} state\n"
                 "Use `load_pretrained` for model-only checkpoints instead of `load_checkpoint`"
             )
         return state_dict

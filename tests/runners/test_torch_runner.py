@@ -517,6 +517,18 @@ def _infer_gather_worker(rank, world_size, invalid):
                 runner.infer("infer")
         else:
             assert runner.infer("infer") == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+            runner.datasets["val"] = torch.arange(5.0).unsqueeze(1)
+            runner.config.dataloader.batch_size = 2
+            runner.build_dataloaders()
+            loader = runner.dataloaders["val"]
+            next(iter(loader))
+            loader.load_state_dict(loader.state_dict())
+            assert runner.infer("val") == [4.0]
+            streamed = [x for batch in runner.infer("val", stream=True) for x in batch]
+            assert streamed == list(range(rank, 5, world_size))
+            runner.dataloaders["val"] = list(reversed(list(loader)))
+            assert runner.infer("val") == list(range(5))
     finally:
         runner.close()
 
@@ -1854,6 +1866,48 @@ class TestTorchRunnerScheduling:
         finally:
             runner.close()
 
+    @pytest.mark.parametrize("interval", [0, 2])
+    def test_step_validation_monitor(self, runner_factory, interval):
+        runner = runner_factory(
+            {"steps": 4, "sched.monitor": "val.loss", "evaluation.interval": interval, "ckpt.enabled": False},
+            runner_type=TinyPlateauTorchRunner,
+        )
+        runner.dataloaders["train"] = [(torch.ones(4), torch.zeros(2))] * 2
+        runner.dataloaders["val"] = [(torch.ones(4), torch.ones(2))]
+        results = runner.train_steps(["train"], ["val"])
+        assert runner.scheduler.last_epoch == (2 if interval else 1)
+        assert runner.scheduler.best == min(row["val"]["loss"] for row in results.values())
+
+    @pytest.mark.parametrize("steps", [1, 4])
+    def test_scheduler_retry(self, runner_factory, steps):
+        class Interrupted(optim.lr_scheduler.StepLR):
+            paused = False
+
+            def step(self, epoch=None):
+                if self.paused:
+                    raise RuntimeError("scheduler paused")
+                super().step(epoch)
+
+        class Runner(StreamingEpochRunner):
+            def __init__(self, config):
+                super().__init__(config)
+                self.scheduler = Interrupted(self.optimizer, step_size=1, gamma=0.1)
+
+        runner = runner_factory({"steps": steps, "sched.interval": "epoch", "ckpt.enabled": False}, runner_type=Runner)
+        runner.dataloaders["a"] = torch_runner_module.StatefulDataLoader([1, 2, 3])
+        runner.dataloaders["b"] = [4]
+        runner.scheduler.paused = True
+        with pytest.raises(RuntimeError, match="scheduler paused"):
+            runner.train_steps(["a", "b"], [])
+        assert not runner.results
+        runner.scheduler.paused = False
+        runner.train_steps(["a", "b"], [])
+        rounds = 1 if steps == 1 else 2
+        assert runner.train_state.global_step == steps
+        assert runner.train_state.epoch == runner.scheduler.last_epoch == rounds
+        assert runner.optimizer.param_groups[0]["lr"] == pytest.approx(0.1 ** (rounds + 1))
+        assert runner.latest_result["a"]["loss"] == (1 if steps == 1 else 3)
+
     def test_raises_for_missing_scheduler_monitor(self, tmp_path: Path) -> None:
         runner = EpochSchedulerRunner(
             {
@@ -2429,6 +2483,19 @@ class TestTorchRunnerLoopResultStability:
         finally:
             runner.close()
 
+    def test_validation_batch_sampler(self, runner_factory):
+        runner = runner_factory(
+            {"steps": 1, "evaluation.steps": 1, "ckpt.enabled": False}, runner_type=StreamingEpochRunner
+        )
+        dataset = list(range(8))
+        sampler = torch.utils.data.RandomSampler(dataset, generator=torch.Generator().manual_seed(7))
+        batches = torch.utils.data.BatchSampler(sampler, batch_size=1, drop_last=False)
+        loader = torch.utils.data.DataLoader(dataset, batch_sampler=batches)
+        runner.dataloaders["train"] = [1]
+        runner.dataloaders["val"] = loader
+        runner.train_steps(["train"], ["val"])
+        assert runner.latest_result["val"]["loss"] == next(iter(loader)).item()
+
     def test_validation_loader_origin(self) -> None:
         configuration = {
             "device": "cpu",
@@ -2713,6 +2780,43 @@ class TestTorchRunnerStepExecution:
             assert runner.train_state.global_step == 0
             torch.testing.assert_close(runner.model.weight, torch.ones(1, 1))
 
+    @pytest.mark.parametrize("resume", [False, True])
+    def test_retry_empty_pass(self, runner_factory, resume):
+        config = {"device": "cpu", "steps": 1, "ckpt": {"backend": "file", "async_mode": "disabled"}}
+        runner = runner_factory(config, runner_type=WeightedLossRunner)
+        batch = {"input": torch.ones(1, 1), "target": torch.zeros(1, 1)}
+        runner.dataloaders["train"] = [{**batch, "loss_normalizer": 0.0}]
+        with pytest.warns(RuntimeWarning, match="no progress"):
+            runner.train_steps(["train"], [])
+        if resume:
+            checkpoint = Path(runner.workspace.checkpoint_dir) / "latest.pth"
+            runner = runner_factory(config, runner_type=WeightedLossRunner)
+            runner.load_checkpoint(checkpoint)
+        runner.dataloaders["train"] = [batch]
+        runner.train_steps(["train"], [])
+        assert runner.train_state.global_step == 1
+        torch.testing.assert_close(runner.model.weight, torch.tensor([[0.8]]))
+
+    @pytest.mark.parametrize("recovers", [True, False])
+    def test_rejected_pass(self, runner_factory, recovers):
+        runner = runner_factory(
+            {"device": "cpu", "steps": 1, "skip_nonfinite_grad": True, "ckpt.enabled": False},
+            runner_type=WeightedLossRunner,
+        )
+        x = torch.ones(1, 1)
+        invalid = torch.full_like(x, float("nan"))
+        targets = iter([invalid, torch.zeros_like(x) if recovers else invalid])
+
+        class Loader:
+            def __iter__(self):
+                yield x, next(targets)
+
+        runner.dataloaders["a"] = Loader()
+        runner.dataloaders["b"] = [(x, 2 * x)]
+        runner.train_steps(["a", "b"], [])
+        assert runner.train_state.global_step == 1
+        torch.testing.assert_close(runner.model.weight, x * (0.8 if recovers else 1.2))
+
     def test_shared_split_budget(self, tmp_path: Path) -> None:
         runner = StreamingEpochRunner(
             {"logging.enabled": False, "workspace.root": str(tmp_path), "steps": 2, "logging.interval": 0}
@@ -2854,11 +2958,18 @@ class TestPeriodicEvaluation:
         finally:
             runner.close()
 
-    def test_epoch_validation_indices(self, tmp_path):
+    @pytest.mark.parametrize("interval", [0, 1])
+    def test_epoch_validation_indices(self, tmp_path, interval):
+        writes = []
+
         class EpochRunner(StreamingEpochRunner):
             def __init__(self, config):
                 super().__init__(config)
                 self.validated_steps = []
+
+            def write_result(self, result, split, steps=None):
+                if split == "val":
+                    writes.append(steps)
 
             def evaluate_step(self, data):
                 self.validated_steps.append(self.train_state.global_step)
@@ -2871,7 +2982,7 @@ class TestPeriodicEvaluation:
                 "logging.enabled": False,
                 "logging.interval": 0,
                 "epochs": 2,
-                "evaluation.interval": 1,
+                "evaluation.interval": interval,
                 "ckpt.enabled": False,
             }
         )
@@ -2879,40 +2990,63 @@ class TestPeriodicEvaluation:
             runner.dataloaders["train"] = [1.0, 2.0]
             runner.dataloaders["val"] = [3.0]
             runner.train_epochs(["train"], ["val"])
-            assert runner.validated_steps == [1, 2, 3, 4]
-            assert list(runner.results) == [1, 2, 3, 4]
-            assert [step for step, result in runner.results.items() if "train" in result] == [2, 4]
+            assert runner.validated_steps == ([1, 2, 3, 4] if interval else [2, 4])
+            assert writes == list(runner.results) == ([1, 2, 3, 4] if interval else [0, 1])
+            trained = [step for step, result in runner.results.items() if "train" in result]
+            assert trained == ([2, 4] if interval else [0, 1])
         finally:
             runner.close()
 
-    def test_validation_split_failure(self, tmp_path):
+    @pytest.mark.parametrize(
+        "steps,interval,error",
+        [(1, 0, RuntimeError), (1, 1, RuntimeError), (2, 1, RuntimeError), (2, 1, KeyboardInterrupt)],
+    )
+    def test_validation_split_failure(self, runner_factory, steps, interval, error):
+        class Loader(torch_runner_module.StatefulDataLoader):
+            def load_state_dict(self, state):
+                super().load_state_dict(state)
+                self.worker_seed = torch.randint(2**31, ()).item()
+
         class FailingRunner(StreamingEpochRunner):
+            fail = True
+
             def evaluate_step(self, data):
-                if self.split == "broken":
-                    raise RuntimeError("validation failed")
+                if self.fail and self.split == "broken":
+                    raise error("validation failed")
                 return super().evaluate_step(data)
 
-        runner = FailingRunner(
+        runner = runner_factory(
             {
                 "device": "cpu",
-                "workspace.dir": str(tmp_path),
-                "logging.enabled": False,
-                "steps": 1,
-                "evaluation.interval": 1,
-                "ckpt.enabled": False,
-            }
+                "steps": steps,
+                "evaluation.interval": interval,
+                "ckpt": {"backend": "file", "async_mode": "disabled"},
+            },
+            runner_type=FailingRunner,
         )
-        try:
-            runner.dataloaders["train"] = [1.0]
-            runner.dataloaders["val"] = [2.0]
-            runner.dataloaders["broken"] = [3.0]
-            with pytest.raises(RuntimeError, match="validation failed"):
-                runner.train_steps(["train"], ["val", "broken"])
-            assert not runner.results
-            assert runner.train_state.last_evaluation_step is None
-            assert runner.mode == torch_runner_module.RunnerMode.train
-        finally:
-            runner.close()
+        samples = [1.0, 5.0]
+        runner.dataloaders["train"] = Loader(samples, batch_size=None, generator=torch.Generator())
+        runner.dataloaders["val"] = [2.0]
+        runner.dataloaders["broken"] = [3.0]
+        rng = torch.get_rng_state()
+        with pytest.raises(error, match="validation failed"):
+            runner.train_steps(["train"], ["val", "broken"])
+        assert torch.equal(torch.get_rng_state(), rng)
+        assert not runner.results
+        assert runner.train_state.last_evaluation_step is None
+        assert runner.mode == torch_runner_module.RunnerMode.train
+
+        runner.fail = False
+        runner.train_steps(["train"], ["val", "broken"])
+        assert runner.train_state.global_step == steps
+        assert runner.train_state.epoch == 1
+        assert list(runner.results) == list(range(1, steps + 1))
+        assert runner.latest_result["train"]["loss"] == sum(samples[:steps]) / steps
+        assert [runner.latest_result[split]["loss"] for split in ("val", "broken")] == [2, 3]
+        for name in ("latest.pth", "model.pth"):
+            assert (Path(runner.workspace.checkpoint_dir) / name).is_file()
+        runner.load_checkpoint(Path(runner.workspace.checkpoint_dir) / "latest.pth")
+        assert torch.equal(torch.get_rng_state(), rng)
 
     @pytest.mark.parametrize("interval", [1, 2])
     def test_validation_checkpoint_history(self, tmp_path, interval):
@@ -2953,28 +3087,48 @@ class TestPeriodicEvaluation:
             runner.close()
 
     @pytest.mark.parametrize("backend", ["file", "dcp"])
-    @pytest.mark.parametrize("interval", [2, 3])
-    def test_epoch_split_resume(self, runner_factory, tmp_path, backend, interval):
+    @pytest.mark.parametrize(
+        "boundary,interval,collector,during_validation",
+        [
+            ("epochs", 2, StreamMetrics, False),
+            ("epochs", 3, GlobalMetrics, False),
+            ("steps", 3, StreamMetrics, False),
+            ("epochs", 1, StreamMetrics, True),
+            ("epochs", 0, StreamMetrics, True),
+            ("steps", 3, StreamMetrics, True),
+            ("steps", 4, GlobalMetrics, True),
+            ("steps", 0, StreamMetrics, True),
+        ],
+    )
+    def test_split_resume(self, runner_factory, tmp_path, backend, boundary, interval, collector, during_validation):
         class SplitRunner(TinyTorchRunner):
             def __init__(self, config):
                 super().__init__(config)
                 self.seen = []
                 self.interrupt = False
-                for split, values in (("a", (1, 2)), ("b", (3, 4)), ("val", (5,))):
+                self.train_metrics = collector(mse(), distributed=False)
+                for split, values in (("a", (1, 2, 3)), ("b", (4, 5, 6)), ("val", (7, 8))):
                     self.datasets[split] = [(torch.full((4,), n / 10), torch.zeros(2)) for n in values]
 
             def train_step(self, data):
-                if self.interrupt and self.train_state.global_step == interval:
+                if self.interrupt and not during_validation and self.train_state.global_step == interval:
                     raise SystemExit
                 self.seen.append((self.split, data[0][0, 0].item()))
                 return super().train_step(data)
+
+            def write_result(self, result, split, steps=None):
+                if self.interrupt and during_validation and split == "val":
+                    self.save_checkpoint(force=True)
+                    raise SystemExit
+                super().write_result(result, split, steps)
 
         def build(name):
             return runner_factory(
                 {
                     "device": "cpu",
                     "seed": 42,
-                    "epochs": 1,
+                    boundary: 1 if boundary == "epochs" else 4,
+                    "accum_steps": 2,
                     "train_splits": ["a", "b"],
                     "evaluation.interval": interval,
                     "logging.interval": 0,
@@ -2996,10 +3150,46 @@ class TestPeriodicEvaluation:
         restored.load_checkpoint(checkpoint)
         restored.train()
         assert source.seen + restored.seen == baseline.seen
+        assert list(restored.results) == list(baseline.results)
+        assert restored.latest_result["val"]["loss"] == baseline.latest_result["val"]["loss"]
         assert restored.train_state.global_step == baseline.train_state.global_step == 4
         for split in ("a", "b"):
             assert restored.latest_result[split]["loss"] == baseline.latest_result[split]["loss"]
+            assert restored.latest_result[split]["mse"] == baseline.latest_result[split]["mse"]
         torch.testing.assert_close(restored.model.state_dict(), baseline.model.state_dict())
+
+    @pytest.mark.parametrize("backend", ["file", "dcp"])
+    def test_resume_patience(self, runner_factory, tmp_path, backend):
+        class ScoredRunner(TinyTorchRunner):
+            def __init__(self, config):
+                super().__init__(config)
+                self.datasets["train"] = [(torch.ones(4), torch.zeros(2))]
+
+            def evaluate_epoch(self, split):
+                return {"loss": float(self.train_state.epoch)}
+
+        def build(path):
+            return runner_factory(
+                {
+                    "device": "cpu",
+                    "epochs": 5,
+                    "score": {"split": "val", "patience": 1, "mode": "min"},
+                    "workspace.dir": str(path),
+                    "dataloader.batch_size": 1,
+                    "ckpt": {"backend": backend, "interval": 1, "async_mode": "disabled"},
+                },
+                runner_type=ScoredRunner,
+            )
+
+        baseline = build(tmp_path / "baseline")
+        baseline.train_epochs(["train"], ["val"])
+        suffix = "pth" if backend == "file" else "pointer"
+        checkpoint = Path(baseline.workspace.checkpoint_dir) / f"ckpt-e000002.{suffix}"
+        resumed = build(tmp_path / "resumed")
+        resumed.load_checkpoint(checkpoint)
+        resumed.train_epochs(["train"], ["val"])
+        assert resumed.train_state.global_step == baseline.train_state.global_step == 3
+        torch.testing.assert_close(resumed.model.state_dict(), baseline.model.state_dict())
 
     def test_stochastic_validation_resume(self, tmp_path):
         class StochasticRunner(TinyTorchRunner):
@@ -3223,7 +3413,8 @@ class TestTorchRunnerSignalsAndShutdown:
         finally:
             runner.close()
 
-    def test_step_mode_split_resume(self, tmp_path) -> None:
+    @pytest.mark.parametrize("accum_steps,shuffle", [(1, False), (2, False), (2, True)])
+    def test_step_mode_split_resume(self, tmp_path, accum_steps, shuffle) -> None:
         class SplitRunner(StreamingEpochRunner):
             def __init__(self, config):
                 super().__init__(config)
@@ -3231,7 +3422,7 @@ class TestTorchRunnerSignalsAndShutdown:
                 self.interrupt = False
 
             def train_step(self, data):
-                self.consumed.append((self.split, int(data.item())))
+                self.consumed.append((self.split, int(data.item()), torch.rand(()).item()))
                 result = super().train_step(data)
                 if self.interrupt and self.train_state.global_step == 6:
                     self.supervisor.request_shutdown(signal.SIGTERM, None)
@@ -3246,16 +3437,17 @@ class TestTorchRunnerSignalsAndShutdown:
                     "logging.interval": 0,
                     "workspace.dir": str(path),
                     "steps": 8,
+                    "accum_steps": accum_steps,
                     "ckpt": {"backend": "file", "async_mode": "disabled"},
                 }
             )
             for split, size in (("a", 10), ("b", 1)):
-                sampler = torch.utils.data.DistributedSampler(
-                    list(range(size)), num_replicas=1, rank=0, seed=42, shuffle=True
-                )
-                runner.dataloaders[split] = torch_runner_module.StatefulDataLoader(
-                    list(range(size)), batch_size=1, sampler=sampler
-                )
+                dataset = list(range(size))
+                if shuffle:
+                    options = {"shuffle": True, "generator": torch.Generator().manual_seed(42)}
+                else:
+                    options = {"sampler": torch.utils.data.DistributedSampler(dataset, num_replicas=1, rank=0, seed=42)}
+                runner.dataloaders[split] = torch_runner_module.StatefulDataLoader(dataset, batch_size=1, **options)
             return runner
 
         baseline = build(tmp_path / "baseline")

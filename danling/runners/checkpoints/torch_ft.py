@@ -217,7 +217,7 @@ class TorchFTCheckpointManager(TorchDistributedCheckpointManager):
         state = super().load_checkpoint(checkpoint_id)
         local_state = self._dataloader_checkpointer.load(checkpoint_id=checkpoint_id)
         if local_state is not None:
-            for key in ("dataloaders", "epoch_loss", "fault_tolerance"):
+            for key in ("dataloaders", "train_progress", "fault_tolerance"):
                 if key in local_state:
                     state[key] = local_state[key]
             if "state" in local_state and "rng" in local_state["state"]:

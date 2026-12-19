@@ -75,14 +75,10 @@ from .mixins import Fp8Mixin
 from .telemetry import LoopTelemetry, RuntimeDiagnostics
 from .utils import RunnerMode, get_precision, on_main_process
 
-TorchDTensor: Any
-TorchReplicate: Any
 try:
-    from torch.distributed.tensor import DTensor as TorchDTensor  # type: ignore[no-redef]
-    from torch.distributed.tensor import Replicate as TorchReplicate  # type: ignore[no-redef]
+    from torch.distributed.tensor import DTensor
 except ImportError:
-    TorchDTensor = None
-    TorchReplicate = None
+    DTensor = None  # type: ignore[assignment, misc]
 
 
 def _seed_dataloader_worker(_worker_id: int) -> None:
@@ -93,107 +89,56 @@ def _seed_dataloader_worker(_worker_id: int) -> None:
 
 
 def _local_reduction_tensor(tensor: torch.Tensor) -> torch.Tensor:
-    if TorchDTensor is None or not isinstance(tensor, TorchDTensor):
+    if DTensor is None or not isinstance(tensor, DTensor):
         return tensor
-
-    def is_replicate(placement: Any) -> bool:
-        check = getattr(placement, "is_replicate", None)
-        return bool(callable(check) and check())
-
-    def is_partial(placement: Any) -> bool:
-        check = getattr(placement, "is_partial", None)
-        return bool(callable(check) and check())
-
-    if all(is_replicate(placement) for placement in tensor.placements):
+    if all(p.is_replicate() for p in tensor.placements):
         return tensor.to_local()
-
-    unsupported = [
-        placement for placement in tensor.placements if not is_replicate(placement) and not is_partial(placement)
-    ]
-    if unsupported:
+    if any(not (p.is_replicate() or p.is_partial()) for p in tensor.placements):
         raise ValueError(f"Cannot reduce DTensor placements: {tensor.placements}")
-
-    if TorchReplicate is None:
-        raise ValueError("Cannot reduce partial DTensor placements without torch.distributed.tensor.Replicate")
-    redistribute = getattr(tensor, "redistribute", None)
-    if not callable(redistribute):
-        raise ValueError(f"Cannot reduce partial DTensor placements: {tensor.placements}")
-    replicated = redistribute(placements=[TorchReplicate() for _ in tensor.placements])
-    return replicated.to_local()
+    return tensor.full_tensor()
 
 
-class _PaddingIndex(int):
-    """A repeated index that keeps a collective in step on the shorter shard."""
+class _ShardIndices(utils.data.DistributedSampler):
+    """Mark the one index DistributedSampler may repeat on a short shard."""
+
+    def __iter__(self):
+        indices = super().__iter__()
+        size = len(range(self.rank, len(self.dataset), self.num_replicas))
+        yield from islice(indices, size)
+        if size < len(self):
+            yield None
 
 
-class _PaddingBatch(NamedTuple):
+class _IndexedBatch(NamedTuple):
     data: Any
+    indices: list[int]
 
 
-class _PaddedShard:
-    """Carry the sampler's padding marker through map-style fetching and collation."""
+class _IndexedDataset:
+    """Keep source indices with the batch, including after worker reordering or resume."""
 
     def __init__(self, dataset, collate):
         self.dataset = dataset
         self.collate = collate
-        # torchdata checks the state protocol without calling __getattr__.
         if isinstance(dataset, Stateful):
             self.state_dict = dataset.state_dict
             self.load_state_dict = dataset.load_state_dict
-
-    def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "dataset"), name)
 
     def __len__(self):
         return len(self.dataset)
 
     def __getitem__(self, index):
-        if isinstance(index, _PaddingIndex):
-            return _PaddingBatch(self.dataset[int(index)])
-        return self.dataset[index]
+        return _IndexedBatch(self.dataset[0 if index is None else index], [] if index is None else [index])
 
     def __getitems__(self, indices):
-        # Padding always occupies a batch of its own. Preserve batched reads.
-        padding = isinstance(indices[0], _PaddingIndex)
-        if padding:
-            indices = [int(indices[0])]
+        valid = [i for i in indices if i is not None]
+        # An otherwise empty batch still needs one forward for model collectives.
         fetch = getattr(self.dataset, "__getitems__", None)
-        items = fetch(indices) if fetch else [self.dataset[i] for i in indices]
-        return _PaddingBatch(items) if padding else items
+        rows = valid or [0]
+        return _IndexedBatch(fetch(rows) if fetch else [self.dataset[i] for i in rows], valid)
 
-    def collate_batch(self, items):
-        if isinstance(items, _PaddingBatch):
-            return _PaddingBatch(self.collate(items.data))
-        return self.collate(items)
-
-
-class _EvaluationSampler(utils.data.DistributedSampler):
-    """Keep equal step counts without mixing repeated indices into a real batch."""
-
-    def __init__(self, dataset, degree, rank, *, batch_size, shuffle, seed=0):
-        super().__init__(dataset, num_replicas=degree, rank=rank, shuffle=shuffle, seed=seed)
-        size = len(range(rank, len(dataset), degree))
-        # DistributedSampler adds at most one index per rank. Only keep it
-        # when omitting it would skip a collective on the other ranks.
-        self.size = size
-        self.pad = size < self.num_samples and size % batch_size == 0
-
-    def __iter__(self):
-        indices = super().__iter__()
-        yield from islice(indices, self.size)
-        if self.pad:
-            yield _PaddingIndex(next(indices))
-
-    def __len__(self):
-        return self.size + int(self.pad)
-
-    def prepare(self, collate, batched):
-        if not self.pad:
-            return self.dataset, collate
-        if collate is None:
-            collate = utils.data.default_collate if batched else utils.data.default_convert
-        shard = _PaddedShard(self.dataset, collate)
-        return shard, shard.collate_batch
+    def collate_batch(self, batch):
+        return _IndexedBatch(self.collate(batch.data), batch.indices)
 
 
 class TorchRunner(Fp8Mixin, BaseRunner):
@@ -246,14 +191,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     _profiler_trace_dir: str | None = None
     _profiler_operator_table_rows: int = 100
     _current_batch: LossBatch | None = None
-    _evaluation_padding: bool = False
     _loss_reporting_reduction: str | None = None
     _accumulation_unit: float = 1.0
     _accumulation_divisor_local: float = 0.0
     _accumulation_divisor_total: float | None = None
     _accumulation_mode: str | None = None
     _train_window_will_flush: bool = False
-    _last_window_empty: bool = False
     _optimizer_parameter_cache: OptimizerParameterCache | None = None
     _supports_torchft_runtime: bool = True
 
@@ -284,6 +227,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         self._accumulation_divisor_local = 0.0
         self._accumulation_mode = None
         self._train_window_will_flush = False
+        self._restored_loaders: set[str] = set()
         self._optimizer_parameter_cache = None
         if self.model is None:
             raise ValueError("cannot initialize TorchRunner: model is not initialized")
@@ -1276,12 +1220,22 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
         raise ValueError(f"could not resolve sched.monitor={monitor!r} from aggregated result {dict(result)!r}")
 
-    def _step_epoch_scheduler(self, result: Mapping[str, Any]) -> bool:
+    def _step_epoch_scheduler(self, result: Mapping[str, Any], *, pending_splits: Sequence[str] = ()) -> bool:
         if self.scheduler is None or self.scheduler_interval != "epoch":
             return False
 
         scheduler_metric = SCHEDULER_METRIC_UNSET
         if scheduler_requires_metric(self.scheduler):
+            if pending_splits:
+                # Intermediate step-mode rounds may use validation only from
+                # this boundary. Wait for a fresh score when one is pending.
+                monitor = self.scheduler_monitor or self.config.score.metric
+                split = monitor.split(".", 1)[0] if "." in monitor else self.score_split
+                if split is not None and split in pending_splits:
+                    row = self.results.get(self.train_state.global_step, {})
+                    if split not in row:
+                        return False
+                    result = {**result, split: row[split]}
             scheduler_metric = self._resolve_scheduler_metric(result)
 
         if self.optimizer_container is not None:
@@ -1323,97 +1277,67 @@ class TorchRunner(Fp8Mixin, BaseRunner):
           dict in `__init__` so non-first/last pipeline stages receive a
           `StepProxyLoader` view. The build logic itself is inherited.
         """
-        datasets = {k: d for k, d in self.datasets.items() if k not in self.dataloaders}
-        dataloader_config = self.config.get("dataloader", NestedDict())
-        default_kwargs = NestedDict({k: v for k, v in dataloader_config.items() if k not in self.datasets})
-        split_kwargs = NestedDict({k: v for k, v in dataloader_config.items() if k in self.datasets})
-        if self.config.deterministic and default_kwargs.get("worker_init_fn") is None:
-            default_kwargs["worker_init_fn"] = _seed_dataloader_worker
-        # Worker/iterator seeds must not consume the model RNG when a loader is
-        # rebuilt on checkpoint resume, even with nondeterministic kernels.
-        for k, dataset in datasets.items():
-            kwargs = NestedDict(default_kwargs)
-            if k in split_kwargs:
-                kwargs.merge(split_kwargs[k], overwrite=True)
+        config = self.config.get("dataloader", NestedDict())
+        defaults = NestedDict({k: v for k, v in config.items() if k not in self.datasets})
+        if self.config.deterministic and defaults.get("worker_init_fn") is None:
+            defaults["worker_init_fn"] = _seed_dataloader_worker
+        for split, dataset in self.datasets.items():
+            if split in self.dataloaders:
+                continue
+            kwargs = NestedDict(defaults)
+            if split in config:
+                kwargs.merge(config[split], overwrite=True)
             if kwargs.get("generator") is None:
+                # Recreating a loader on resume must not advance the model RNG.
                 generator = torch.Generator()
                 if self.config.seed is None:
                     generator.seed()
                 else:
-                    generator.manual_seed(int(self.config.seed) + int(self.rank))
+                    generator.manual_seed(int(self.config.seed) + self.rank)
                 kwargs["generator"] = generator
-            is_train_split = k in self.train_splits
-            shuffle = kwargs.pop("shuffle", is_train_split)
-            collate_fn = kwargs.pop("collate_fn", self.collate_fn)
-            batch_sampler = kwargs.pop("batch_sampler", None)
-            if batch_sampler is not None:
-                kwargs.pop("batch_size", None)
-                kwargs.pop("drop_last", None)
-                kwargs.pop("sampler", None)
-                self.dataloaders[k] = StatefulDataLoader(
-                    dataset,
-                    batch_sampler=batch_sampler,
-                    collate_fn=collate_fn,
-                    **kwargs,
-                )
-                continue
-            kwargs.setdefault("drop_last", is_train_split)
-            sampler = kwargs.pop("sampler", None)
-            if sampler is None:
-                sampler = self.build_datasampler(dataset, split=k, shuffle=shuffle)
-                if (
-                    type(sampler) is utils.data.DistributedSampler
-                    and not is_train_split
-                    and k in self.evaluate_splits
-                    and not kwargs["drop_last"]
-                    and not sampler.drop_last
-                ):
-                    sampler = _EvaluationSampler(
-                        dataset,
-                        *self._evaluation_data_parallel_info(),
-                        batch_size=kwargs.get("batch_size") or 1,
-                        shuffle=sampler.shuffle,
-                        seed=sampler.seed,
-                    )
-                    dataset, collate_fn = sampler.prepare(collate_fn, kwargs.get("batch_size", 1) is not None)
-                if type(sampler) is StatefulRandomSampler:
-                    # Loader worker seeds and sampler replay must not advance each other's RNG.
-                    sampler.generator = torch.Generator().set_state(kwargs["generator"].get_state())
-            self.dataloaders[k] = StatefulDataLoader(dataset, sampler=sampler, collate_fn=collate_fn, **kwargs)
+
+            training = split in self.train_splits
+            shuffle = kwargs.pop("shuffle", training)
+            collate = kwargs.pop("collate_fn", self.collate_fn)
+            if kwargs.get("batch_sampler") is not None:
+                for key in ("batch_size", "drop_last", "sampler"):
+                    kwargs.pop(key, None)
+            else:
+                kwargs.setdefault("drop_last", training)
+                if kwargs.get("sampler") is None:
+                    sampler = self.build_datasampler(dataset, split=split, shuffle=shuffle)
+                    if type(sampler) is StatefulRandomSampler:
+                        # Sampler replay must be independent of worker seeds.
+                        sampler.generator = kwargs["generator"].clone_state()
+                    elif (
+                        type(sampler) is utils.data.DistributedSampler
+                        and not training
+                        and split in self.evaluate_splits
+                    ):
+                        dataset, sampler, collate = self._evaluation_shard(
+                            dataset,
+                            sampler,
+                            collate,
+                            drop_last=kwargs["drop_last"],
+                            batched=kwargs.get("batch_size", 1) is not None,
+                        )
+                    kwargs["sampler"] = sampler
+            self.dataloaders[split] = StatefulDataLoader(dataset, collate_fn=collate, **kwargs)
+
+    def _data_parallel_info(self) -> tuple[int, int]:
+        """Validation covers the dataset once within each native replica group."""
+        return self.world_size, self.rank
 
     def build_datasampler(self, dataset: Any, *, split: str, shuffle: bool) -> Any:
-        """
-        Build the sampler for one dataset split.
-
-        **Called when:** `build_dataloaders` materializes a split from
-        `self.datasets`.
-
-        Args:
-            dataset: Dataset object for the split.
-            split: Split name being materialized.
-            shuffle: Whether this split should be sampled in shuffled order.
-
-        Returns:
-            A local random/sequential sampler in single-process mode, or a
-            `DistributedSampler` in distributed mode.
-
-        **Backend notes:**
-
-        - `ParallelRunner` overrides replica/rank selection so data-parallel
-          sampling follows its topology instead of raw global rank.
-        """
-        if self.distributed:
-            num_replicas = self.world_size
-            rank = self.rank
-            if self.fault_tolerance is not None:
-                num_replicas, rank = self.fault_tolerance.data_parallel_info(num_replicas, rank)
-            return utils.data.distributed.DistributedSampler(
-                dataset,
-                num_replicas=num_replicas,
-                rank=rank,
-                shuffle=shuffle,
-            )
-        return StatefulRandomSampler(dataset) if shuffle else utils.data.SequentialSampler(dataset)
+        """Sample a map-style split within its data-parallel group. Streams own their sharding."""
+        if isinstance(dataset, utils.data.IterableDataset):
+            return None
+        if not self.distributed:
+            return StatefulRandomSampler(dataset) if shuffle else utils.data.SequentialSampler(dataset)
+        degree, rank = self._data_parallel_info()
+        if self.fault_tolerance is not None:
+            degree, rank = self.fault_tolerance.data_parallel_info(degree, rank)
+        return utils.data.DistributedSampler(dataset, degree, rank, shuffle=shuffle)
 
     @staticmethod
     def collate_fn(batch):
@@ -1958,9 +1882,21 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
         return fresh(metrics)
 
-    def _evaluation_data_parallel_info(self) -> tuple[int, int]:
-        """Validation covers the dataset within each native replica group."""
-        return self.world_size, self.rank
+    def _evaluation_shard(self, dataset, sampler, collate, *, drop_last, batched, for_inference=True):
+        degree, rank = self._data_parallel_info()
+        # Inference restores dataset order. A validation-only pass needs row
+        # identities just when a rank would receive a duplicate.
+        indexed = not (sampler.drop_last or drop_last) and (for_inference or len(dataset) % degree != 0)
+        sampler_cls = _ShardIndices if indexed else utils.data.DistributedSampler
+        sampler = sampler_cls(
+            dataset, degree, rank, shuffle=sampler.shuffle, seed=sampler.seed, drop_last=sampler.drop_last
+        )
+        if indexed:
+            if collate is None:
+                collate = utils.data.default_collate if batched else utils.data.default_convert
+            dataset = _IndexedDataset(dataset, collate)
+            collate = dataset.collate_batch
+        return dataset, sampler, collate
 
     def build_evaluation_dataset(self, dataset: Any) -> Any:
         """Provide an independent origin for validation when the dataset owns state."""
@@ -1987,7 +1923,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if type(source) not in (utils.data.DataLoader, StatefulDataLoader):
             raise TypeError("custom validation loaders must provide build_evaluation_dataloader(split)")
         dataset, collate = source.dataset, source.collate_fn
-        if isinstance(dataset, _PaddedShard):
+        if isinstance(dataset, _IndexedDataset):
             dataset, collate = dataset.dataset, dataset.collate
         dataset = self.build_evaluation_dataset(dataset)
 
@@ -1995,25 +1931,23 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             seed = torch.initial_seed() if self.config.seed is None else int(self.config.seed) + self.rank
             return torch.Generator().manual_seed(original.initial_seed() if original is not None else seed)
 
-        sampler = source.sampler
+        batch_sampler = source.batch_sampler if source.batch_size is None else None
+        if batch_sampler is not None and type(batch_sampler) not in (utils.data.BatchSampler, StatefulBatchSampler):
+            raise TypeError("custom validation batching must provide build_evaluation_dataloader(split)")
+        # With explicit batching, DataLoader.sampler can be an unused default.
+        sampler = batch_sampler.sampler if batch_sampler is not None else source.sampler
         if type(sampler) is utils.data.SequentialSampler:
             sampler = utils.data.SequentialSampler(dataset)
-        elif type(sampler) in (utils.data.DistributedSampler, _EvaluationSampler):
-            degree, rank = self._evaluation_data_parallel_info()
-            if sampler.drop_last or source.drop_last:
-                sampler = utils.data.DistributedSampler(
-                    dataset, degree, rank, shuffle=sampler.shuffle, seed=sampler.seed, drop_last=sampler.drop_last
-                )
-            else:
-                sampler = _EvaluationSampler(
-                    dataset,
-                    degree,
-                    rank,
-                    batch_size=source.batch_size or 1,
-                    shuffle=sampler.shuffle,
-                    seed=sampler.seed,
-                )
-                dataset, collate = sampler.prepare(collate, source.batch_sampler is not None)
+        elif type(sampler) in (utils.data.DistributedSampler, _ShardIndices):
+            batching = batch_sampler if batch_sampler is not None else source
+            dataset, sampler, collate = self._evaluation_shard(
+                dataset,
+                sampler,
+                collate,
+                drop_last=batching.drop_last,
+                batched=source.batch_sampler is not None,
+                for_inference=False,
+            )
         elif type(sampler) in (utils.data.RandomSampler, StatefulRandomSampler):
             sampler = type(sampler)(
                 dataset,
@@ -2041,52 +1975,15 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         }
         kwargs["generator"] = generator(source.generator)
         kwargs["collate_fn"] = collate
-        if source.batch_size is None and source.batch_sampler is not None:
-            batch_sampler = source.batch_sampler
-            if type(batch_sampler) not in (utils.data.BatchSampler, StatefulBatchSampler):
-                raise TypeError("custom validation batching must provide build_evaluation_dataloader(split)")
+        if batch_sampler is not None:
             kwargs["batch_sampler"] = type(batch_sampler)(sampler, batch_sampler.batch_size, batch_sampler.drop_last)
         else:
             kwargs.update(sampler=sampler, batch_size=source.batch_size, drop_last=source.drop_last)
         return type(source)(dataset, **kwargs)
 
     @contextmanager
-    def _evaluation_context(self, evaluate_splits: Sequence[str]):
-        """Isolate validation inserted at a safe training boundary.
-
-        Callers must complete any distributed healing before entering. Factories
-        execute after the RNG snapshot and are covered by exception restoration.
-        This scope does not begin an optimizer/FT transaction or change progress.
-        Checkpoints within it export the entering training RNG and loader state.
-        """
-        names = (
-            "meters",
-            "metrics",
-            "train_metrics",
-            "evaluate_metrics",
-            "split",
-            "_evaluation_result_index",
-            "_loss_reporting_reduction",
-            "_current_batch",
-            "_accumulation_mode",
-            "_accumulation_divisor_local",
-            "_accumulation_divisor_total",
-            "_pipeline_loss_reduction",
-            "_pipeline_loss_divisor_local",
-            "_pipeline_loss_weighting",
-            "_pipeline_backward_scaled",
-            "_pipeline_batch_normalizer",
-            "_pipeline_target_normalizer",
-            "_pipeline_normalizer_ratio",
-        )
-        absent = object()
-        saved = {name: getattr(self, name, absent) for name in names}
-        mode = self.mode
-        modules: dict[int, tuple[nn.Module, bool]] = {}
-        for model in [self.model, self.ema, *(getattr(self, "model_parts", None) or ())]:
-            if isinstance(model, nn.Module):
-                for module in model.modules():
-                    modules.setdefault(id(module), (module, module.training))
+    def _preserve_training_rng(self):
+        """Keep validation and iterator reconstruction off the training RNG streams."""
         python_rng = random.getstate()
         numpy_rng = np_random.get_state() if np_random is not None else None
         cpu_rng = torch.get_rng_state()
@@ -2096,18 +1993,67 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             if device not in devices:
                 devices.append(device)
         cuda_rng = {device: torch.cuda.get_rng_state(device) for device in devices}
+        try:
+            yield {"python": python_rng, "numpy": numpy_rng, "torch_cpu": cpu_rng, "cuda": cuda_rng}
+        finally:
+            random.setstate(python_rng)
+            if numpy_rng is not None:
+                np_random.set_state(numpy_rng)
+            torch.set_rng_state(cpu_rng)
+            for device, state in cuda_rng.items():
+                torch.cuda.set_rng_state(state, device)
+
+    @contextmanager
+    def _evaluation_context(self, evaluate_splits: Sequence[str] = ()):
+        """Isolate validation inserted at a safe training boundary.
+
+        Callers must complete any distributed healing before entering. Factories
+        execute after the RNG snapshot and are covered by exception restoration.
+        This scope does not begin an optimizer/FT transaction or change progress.
+        Checkpoints within it export the entering training RNG and loader state.
+        Named splits get fresh loaders for periodic validation. A one-off
+        final evaluation can keep the caller's loaders and their starting cursors.
+        """
+        names = (
+            "meters",
+            "_evaluation_training_meters",
+            "metrics",
+            "train_metrics",
+            "evaluate_metrics",
+            "split",
+            "_evaluation_result_index",
+            "_loss_reporting_reduction",
+            "_current_batch",
+            "_accumulation_mode",
+            "_accumulation_unit",
+            "_accumulation_divisor_local",
+            "_accumulation_divisor_total",
+            "_pipeline_loss_reduction",
+            "_pipeline_loss_divisor_local",
+            "_pipeline_loss_weighting",
+            "_pipeline_backward_scaled",
+            "_pipeline_batch_normalizer",
+            "_pipeline_target_normalizer",
+            "_pipeline_prescale",
+        )
+        absent = object()
+        saved = {name: getattr(self, name, absent) for name in names}
+        mode = self.mode
+        modules: dict[int, tuple[nn.Module, bool]] = {}
+        for model in [self.model, self.ema, *(getattr(self, "model_parts", None) or ())]:
+            if isinstance(model, nn.Module):
+                for module in model.modules():
+                    modules.setdefault(id(module), (module, module.training))
         stored_rng = self.rng_state.state_dict()
         previous_rng = getattr(self, "_evaluation_training_rng", None)
         previous_loaders = getattr(self, "_evaluation_training_dataloaders", None)
         original_loaders = self.dataloaders
-        try:
-            with torch.random.fork_rng(devices=devices):
-                self._evaluation_training_rng = previous_rng or {
-                    "python": python_rng,
-                    "numpy": numpy_rng,
-                    "torch_cpu": cpu_rng,
-                    "cuda": cuda_rng,
-                }
+        with self._preserve_training_rng() as rng:
+            try:
+                # Validation uses separate meters. Keep the training references
+                # live and serialize them only if a checkpoint is requested.
+                self._evaluation_training_meters = self._checkpoint_meters()
+                self._evaluation_training_rng = previous_rng or rng
                 self._evaluation_training_dataloaders = (
                     previous_loaders if previous_loaders is not None else copy.deepcopy(self.dataloaders.state_dict())
                 )
@@ -2117,27 +2063,32 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     raise TypeError("build_evaluation_metrics() must not return a training collector")
                 loaders = {split: self.build_evaluation_dataloader(split) for split in evaluate_splits}
                 self.evaluate_metrics = metrics
-                self._evaluation_result_index = self.train_state.global_step
+                if evaluate_splits:
+                    self._evaluation_result_index = self.train_state.global_step
                 self.dataloaders = copy.copy(original_loaders)
                 for split, loader in loaders.items():
                     self.dataloaders[split] = loader
                 yield
-        finally:
-            self._mode = mode
-            for module, training in modules.values():
-                module.training = training
-            self.dataloaders = original_loaders
-            for name, value in saved.items():
-                if value is absent:
-                    self.__dict__.pop(name, None)
-                else:
-                    setattr(self, name, value)
-            random.setstate(python_rng)
-            if numpy_rng is not None:
-                np_random.set_state(numpy_rng)
-            self.rng_state.load_state_dict(stored_rng)
-            self._evaluation_training_rng = previous_rng
-            self._evaluation_training_dataloaders = previous_loaders
+            except BaseException:
+                # Retrying the interrupted loop creates new training iterators.
+                # Reopen stateful loaders at the same cursors as a checkpoint resume.
+                positions = getattr(self, "_evaluation_training_dataloaders", None)
+                if positions:
+                    original_loaders.load_state_dict(positions)
+                raise
+            finally:
+                self._mode = mode
+                for module, training in modules.values():
+                    module.training = training
+                self.dataloaders = original_loaders
+                for name, value in saved.items():
+                    if value is absent:
+                        self.__dict__.pop(name, None)
+                    else:
+                        setattr(self, name, value)
+                self.rng_state.load_state_dict(stored_rng)
+                self._evaluation_training_rng = previous_rng
+                self._evaluation_training_dataloaders = previous_loaders
 
     def _train_no_sync_targets(self) -> tuple[nn.Module, ...]:
         if isinstance(self.model, nn.parallel.DistributedDataParallel):
@@ -2479,7 +2430,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if grad_scale is not None:
             self._scale_optimizer_gradients(grad_scale)
         # Record the global decision before the accumulation state is reset.
-        self._last_window_empty = self._accumulation_is_empty()
+        empty_window = self._accumulation_is_empty()
         max_grad_value = self.max_grad_value
         max_grad_norm = self.max_grad_norm
         skip_nonfinite_grad = self.skip_nonfinite_grad
@@ -2488,9 +2439,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if skip_nonfinite_grad or self.grad_scaler is not None or fault_tolerant:
             has_nonfinite_grad = self._optimizer_has_nonfinite_grad()
             has_nonfinite_grad = self._sync_optimizer_skip_decision(has_nonfinite_grad)
-        commit = not has_nonfinite_grad and not self._last_window_empty
+        commit = not has_nonfinite_grad and not empty_window
         if fault_tolerant and self.fault_tolerance is not None:
-            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not self._last_window_empty
+            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not empty_window
         if not commit:
             self._zero_optimizer_grad()
             self._update_grad_scaler(overflow=has_nonfinite_grad, committed=False)
@@ -2569,36 +2520,97 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         with context:
             return next(iterator, None)
 
-    def _iter_train_batches(self, loader: Any) -> Iterator[tuple[int, Any, bool]]:
-        iterator = None
-        generation = -1
-
-        def begin_window():
-            nonlocal iterator, generation
-            self._train_checkpoint_ready = True
-            self.supervisor.maybe_handle_termination_signal()
-            # Recovery may restore loader/RNG state. Start it before fetching
-            # the window's first batch, rather than after selecting its data.
-            self._begin_optimizer_window()
-            current_generation = getattr(self, "_dataloader_state_generation", 0)
-            if iterator is None or generation != current_generation:
-                iterator = iter(enumerate(loader))
-                generation = current_generation
-            self._train_checkpoint_ready = False
-            return self._next_train_batch(iterator)
-
-        current = begin_window()
+    def _iter_train_window(self, iterator) -> Iterator[tuple[Any, bool]]:
+        """Peek only inside an accumulation window, never across a checkpoint boundary."""
+        current = self._next_train_batch(iterator)
+        self.train_state.split_exhausted = current is None
         while current is not None:
-            iteration, data = current
-            next_micro_step = self.train_state.micro_step + 1
-            reaches_accum_boundary = self.accum_steps <= 1 or next_micro_step % self.accum_steps == 0
-            # Only peek when a partial accumulation window needs an end-of-loader
-            # check. At optimizer/checkpoint boundaries the loader must describe
-            # the last consumed batch, without an uncheckpointed lookahead batch.
-            next_item = None if reaches_accum_boundary else self._next_train_batch(iterator)
-            yield iteration, data, reaches_accum_boundary or next_item is None
-            current = begin_window() if reaches_accum_boundary else next_item
-        self._train_checkpoint_ready = True
+            _, data = current
+            full = (self.train_state.micro_step + 1) % self.accum_steps == 0
+            current = None if full else self._next_train_batch(iterator)
+            self.train_state.split_exhausted = not full and current is None
+            yield data, current is None
+
+    def _start_train_split(self, split: str) -> None:
+        state = self.train_state
+        if state.active_split is not None and state.active_split != split:
+            raise ValueError(
+                f"cannot start {split!r}: resume requires unfinished training split {state.active_split!r}"
+            )
+        self.mode = RunnerMode.train
+        self.split = split
+        self.metrics = self.train_metrics
+        progress = self._train_progress
+        if state.active_split is None or progress is not None:
+            self._loss_reporting_reduction = None
+            self.meters.reset()
+            if self.metrics is not None:
+                self.metrics.reset()
+        state.active_split = split
+        if progress is not None:
+            self.meters.load_state_dict(progress["meters"])
+            self._loss_reporting_reduction = progress["loss_reduction"]
+            if "metrics" in progress:
+                if self.metrics is None:
+                    raise ValueError("resuming this training split requires train_metrics")
+                self.metrics.load_state_dict(progress["metrics"])
+            self._train_progress = None
+        self._reset_accumulation_normalization()
+        if self.optimizer_container is not None:
+            self.optimizer_container.zero_grad()
+        elif self.optimizer is not None:
+            self.optimizer.zero_grad()
+
+    def _loop_batches(self, loader: Any):
+        """Open the iterator consumed by a training or evaluation loop."""
+        return iter(loader)
+
+    def _prepare_train_samplers(self, splits: Sequence[str]) -> None:
+        # Match build_dataloaders for user-supplied shuffled loaders before
+        # validation or a checkpoint can initialize a later split's iterator.
+        for split in splits:
+            loader = self.dataloaders.get(split)
+            if not isinstance(loader, StatefulDataLoader):
+                continue
+            sampler = loader.sampler
+            if type(sampler) is StatefulRandomSampler and sampler.generator is loader.generator:
+                sampler.generator = loader.generator.clone_state()
+
+    def _train_iterator(self, split: str, loader: Any, epoch: int):
+        self._set_loader_epoch(loader, epoch)
+        offset = self.train_state.sampler_offsets.get(split, 0)
+        if offset and not callable(getattr(loader, "load_state_dict", None)):
+            if type(loader) not in (list, tuple, range):
+                raise TypeError(f"mid-pass resume requires a stateful dataloader for split {split!r}")
+            return enumerate(self._loop_batches(islice(loader, offset, None)))
+        if split in self._restored_loaders:
+            self._restored_loaders.remove(split)
+            if not offset and isinstance(loader, StatefulDataLoader) and loader.generator is None:
+                # Materialize the saved cursor without drawing another worker
+                # seed from the model RNG. At EOF, the next pass still needs
+                # its own seed when enumerate opens the fresh iterator.
+                with self._preserve_training_rng():
+                    loader.state_dict()
+        if offset:
+            with self._preserve_training_rng():
+                return enumerate(self._loop_batches(loader))
+        return enumerate(self._loop_batches(loader))
+
+    def _run_train_batch(self, data: Any, will_flush: bool):
+        """Execute and account for one micro-batch before exposing any save point."""
+        self._train_window_will_flush = will_flush
+        try:
+            with self._loss_batch(data) as batch:
+                _, loss = self.train_step(data)
+        finally:
+            self._train_window_will_flush = False
+        loss, loss_n = self._reported_loss(batch, loss, data)
+        if loss is not None:
+            self._update_loss_meter(loss, loss_n)
+        if self.scheduler is not None and hasattr(self.scheduler, "get_last_lr"):
+            self.meters.lr.update(self.scheduler.get_last_lr()[0])
+        self.supervisor.mark_heartbeat_progress()
+        return loss, loss_n
 
     def _resolve_requested_splits(
         self,
@@ -2697,22 +2709,26 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             return False
 
         result = RoundDict()
-        with self._evaluation_context(splits):
-            for split in splits:
-                if self.config.evaluation.steps is None:
-                    result[split] = self.evaluate_epoch(split)
-                else:
-                    result[split] = self.evaluate_steps(split, steps=self.config.evaluation.steps)
+        ready = self.can_checkpoint_for_shutdown()
+        self._train_checkpoint_ready = False
+        try:
+            with self._evaluation_context(splits):
+                for split in splits:
+                    if self.config.evaluation.steps is None:
+                        result[split] = self.evaluate_epoch(split)
+                    else:
+                        result[split] = self.evaluate_steps(split, steps=self.config.evaluation.steps)
+        finally:
+            self._train_checkpoint_ready = ready
 
         self.append_result(result, index=step)
         self.train_state.last_evaluation_step = step
         if checkpoint:
             self.save_result()
             self._save_evaluation_checkpoint()
-        self.supervisor.maybe_handle_termination_signal()
         return True
 
-    def _save_evaluation_checkpoint(self, *, epochs: int | None = None, at_epoch_end: bool = False) -> None:
+    def _save_evaluation_checkpoint(self, *, epochs: int | None = None, last_step: bool = False) -> None:
         # Every collective participant must enter a best-triggered save. The
         # writer still decides whether to publish its own native best alias.
         improved = self.is_best
@@ -2724,9 +2740,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                 dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=group)
             improved = bool(vote.item())
         previous = getattr(self, "_checkpoint_from_evaluation", False)
-        self._checkpoint_from_evaluation = not at_epoch_end
+        self._checkpoint_from_evaluation = epochs is None
         try:
-            self.save_checkpoint(epochs=epochs, force=improved)
+            self.save_checkpoint(epochs=epochs, force=improved, last_step=last_step)
         finally:
             self._checkpoint_from_evaluation = previous
 
@@ -2764,54 +2780,63 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         total_epochs = self.epochs
         if total_epochs is None:
             raise ValueError("cannot run epoch-mode training: config.epochs is not set")
+        self._prepare_train_samplers(train_splits)
         # Even a completed resume needs healing and membership before final
         # collective checkpoint/export; no batch is fetched by this handshake.
         self._begin_optimizer_window()
         print(f"train: epoch mode start epoch={self.train_state.epoch} total_epochs={total_epochs}")
-        periodic = self._training_evaluation_enabled
-        early_stop_counter = 0
-        patience = self.patience
-        for epoch in range(self.train_state.epoch, total_epochs):
+        state = self.train_state
+        while state.epoch < total_epochs and state.early_stop_counter <= self.patience:
             self.supervisor.maybe_handle_termination_signal()
-            self.train_state.epoch = epoch
-            result = RoundDict()
+            epoch = state.epoch
+            if state.epoch_start_step is None:
+                state.epoch_start_step = state.global_step
             with self._training_evaluation_splits(evaluate_splits):
                 for split in train_splits:
-                    # A completed StatefulDataLoader starts a new pass on iteration.
-                    # Keep its result across mid-epoch saves instead of replaying it.
                     if split not in self._epoch_results:
                         self._epoch_results[split] = self.train_epoch(split)
-                    result[split] = self._epoch_results[split]
                     self.supervisor.maybe_handle_termination_signal()
-            if periodic:
-                self._maybe_evaluate_during_training(evaluate_splits, force=True, checkpoint=False)
-                row = self.results.get(self.train_state.global_step, {})
-                result.update({split: row[split] for split in evaluate_splits if split in row})
-            else:
-                for split in evaluate_splits:
-                    result[split] = self.evaluate_epoch(split)
-                    self.supervisor.maybe_handle_termination_signal()
-            self._step_epoch_scheduler(result)
-            index = self.train_state.global_step if periodic else epoch
-            self.append_result(result, index=index)
-            print(self.format_epoch_result(result, epochs=epoch, total_epochs=total_epochs))
-            self.save_result()
-            self.train_state.epoch = epoch + 1
-            self._epoch_results = RoundDict()
-            # Call every epoch: the manager persists periodic history on cadence and
-            # publishes `best.pth` whenever the score improved this epoch.
-            if periodic:
-                self._save_evaluation_checkpoint(epochs=epoch, at_epoch_end=True)
-            else:
-                self.save_checkpoint(epochs=epoch)
-            early_stop_counter = 0 if self.is_best else early_stop_counter + 1
-            if early_stop_counter > patience:
+
+            # No signal checkpoint may observe a partly published validation row,
+            # or a scheduler update without the corresponding epoch transition.
+            self._train_checkpoint_ready = False
+            try:
+                result = self._epoch_results
+                self._finish_training_evaluation(result, evaluate_splits)
+                self._step_epoch_scheduler(result)
+                index = state.global_step if self._training_evaluation_enabled else epoch
+                self.append_result(result, index=index)
+                print(self.format_epoch_result(result, epochs=epoch, total_epochs=total_epochs))
+                self.save_result()
+                state.early_stop_counter = 0 if self.is_best else state.early_stop_counter + 1
+                state.epoch += 1
+                state.epoch_start_step = None
+                self._epoch_results = RoundDict()
+                stop = state.early_stop_counter > self.patience
+                final = state.epoch == total_epochs or stop
+                if self._training_evaluation_enabled:
+                    self._save_evaluation_checkpoint(epochs=epoch, last_step=final)
+                else:
+                    self.save_checkpoint(epochs=epoch, last_step=final)
+            finally:
+                self._train_checkpoint_ready = True
+            self.supervisor.maybe_handle_termination_signal()
+            if stop:
                 print("train: early-stop triggered")
                 break
-        # The resume cursor points to the next epoch; history uses the completed epoch index.
-        self.save_checkpoint(epochs=self.train_state.epoch - 1, last_step=True)
         self.save_model_checkpoint()
         return self.results
+
+    def _finish_training_evaluation(self, result: RoundDict, splits: list[str], *, step_mode: bool = False) -> None:
+        """Keep completed validation available if the epoch scheduler needs a retry."""
+        if self._training_evaluation_enabled:
+            self._maybe_evaluate_during_training(splits, force=True, checkpoint=False)
+            row = self.results.get(self.train_state.global_step, {})
+            result.update({split: row[split] for split in splits if split in row})
+        elif any(split not in result for split in splits):
+            evaluate = self.evaluate_steps if step_mode else self.evaluate_epoch
+            with self._evaluation_context():
+                result.update({split: evaluate(split) for split in splits})
 
     def train_epoch(self, split: str = "train") -> RoundDict:
         """
@@ -2850,80 +2875,141 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                 Step-mode counterpart that consumes splits against a global
                 step budget instead of one epoch per split.
         """
+        splits = getattr(self, "_active_evaluation_splits", self.evaluate_splits)
+        return self._train_split(split, splits, iterators={})
+
+    def _train_split(
+        self,
+        split: str,
+        evaluate_splits: list[str],
+        *,
+        iterators: dict[str, Iterator],
+        total_steps: int | None = None,
+    ) -> RoundDict:
+        """Consume complete windows up to a split EOF or a step-mode budget.
+
+        A checkpoint records both the loader position and whether EOF was
+        already observed. Starting a new iterator after EOF starts a new pass.
+        """
+        state = self.train_state
         loader = self.dataloaders[split]
-        loader_length = self._loader_length(loader)
-        length = loader_length - 1 if loader_length is not None else None
-        last_loss: torch.Tensor | None = None
-        last_loss_n: float | None = None
-        self._set_loader_epoch(loader, self.train_state.epoch)
-        self.mode = RunnerMode.train
-        self.split = split
-        self.meters.reset()
-        if self._epoch_loss is not None and self._epoch_loss[0] == split:
-            _, self._loss_reporting_reduction, total, count = self._epoch_loss
-            self.meters.loss.update(total / count if count else 0.0, n=count)
-        self.metrics = self.train_metrics
-        if self.metrics is not None:
-            self.metrics.reset()
+        step_mode = total_steps is not None
+        target = state.step_mode_target if step_mode else None
+        epoch, split_index = state.epoch, state.step_mode_split_index
+        length = self._loader_length(loader)
+        if length is not None:
+            length -= 1
+        resuming = state.active_split == split
+        self._start_train_split(split)
+        if resuming and state.global_step != total_steps:
+            # A checkpoint taken during validation predates publication of
+            # that step's result. A completed row is already deduplicated.
+            self._maybe_evaluate_during_training(evaluate_splits)
         telemetry = LoopTelemetry(self, start_time=self.loop_time())
-        self._reset_accumulation_normalization()
-        if self.optimizer_container is not None:
-            self.optimizer_container.zero_grad()
-        elif self.optimizer is not None:
-            self.optimizer.zero_grad()
+        loss = loss_n = None
 
-        for iteration, data, will_flush in self._iter_train_batches(loader):
+        while True:
             self.supervisor.maybe_handle_termination_signal()
-            step_before = self.train_state.global_step
-            self._train_window_will_flush = will_flush
-            try:
-                with self._loss_batch(data) as batch:
-                    _, loss = self.train_step(data)
-            finally:
-                self._train_window_will_flush = False
-            loss, loss_n = self._reported_loss(batch, loss, data)
-            if loss is not None:
-                self._update_loss_meter(loss, loss_n)
-                meter = self.meters.loss
-                self._epoch_loss = (split, self._loss_reporting_reduction, meter.sum, meter.count)
-            self._train_checkpoint_ready = will_flush
-            self.supervisor.mark_heartbeat_progress()
-            self.supervisor.maybe_handle_termination_signal()
-            current_time = self.loop_time()
-            if self.scheduler is not None and hasattr(self.scheduler, "get_last_lr"):
-                self.meters.lr.update(self.scheduler.get_last_lr()[0])
-            telemetry.observe(iteration=iteration, data=data, current_time=current_time)
+            if state.split_exhausted:
+                iterators.pop(split, None)
+                state.sampler_offsets.pop(split, None)
+                state.split_exhausted = False
+                if not step_mode:
+                    break
+                state.sampler_epochs[split] = state.sampler_epochs.get(split, epoch) + 1
+                # Allow the remainder of a restored pass and one complete retry.
+                state.empty_passes += 1
+                if state.empty_passes >= 2:
+                    break
+            if target is not None and state.global_step >= target:
+                break
 
-            if self.train_state.global_step > step_before:
-                splits = getattr(self, "_active_evaluation_splits", self.evaluate_splits)
-                self._maybe_evaluate_during_training(splits)
+            generation = getattr(self, "_dataloader_state_generation", 0)
+            self._begin_optimizer_window()
+            if getattr(self, "_dataloader_state_generation", 0) != generation:
+                # Healing can replace the complete plan or only the local cursor.
+                iterators.clear()
+                if step_mode and (state.epoch, state.step_mode_split_index, state.step_mode_target) != (
+                    epoch,
+                    split_index,
+                    target,
+                ):
+                    return RoundDict()
+                if self._train_progress is not None:
+                    self._start_train_split(split)
+                    continue
 
-            if self.log_interval > 0 and (
-                (iteration > 0 and iteration % self.log_interval == 0) or iteration == length
-            ):
-                telemetry.emit_log(split=split, iteration=iteration, length=length, loss=loss, loss_n=loss_n)
-            last_loss = loss
-            last_loss_n = loss_n
+            if split not in iterators:
+                sampler_epoch = state.sampler_epochs.setdefault(split, epoch) if step_mode else epoch
+                iterators[split] = self._train_iterator(split, loader, sampler_epoch)
+            self._train_checkpoint_ready = False
+            before = state.global_step
+            for data, will_flush in self._iter_train_window(iterators[split]):
+                iteration = state.sampler_offsets.get(split, 0)
+                state.sampler_offsets[split] = iteration + 1
+                if step_mode:
+                    iteration = telemetry.processed_batches
+                loss, loss_n = self._run_train_batch(data, will_flush)
+                telemetry.observe(iteration=iteration, data=data, current_time=self.loop_time())
+                if self.log_interval <= 0:
+                    continue
+                if step_mode:
+                    step = state.global_step
+                    if step > before and (step % self.log_interval == 0 or step == target):
+                        telemetry.emit_log(
+                            split=split,
+                            iteration=iteration,
+                            length=total_steps,
+                            loss=loss,
+                            loss_n=loss_n,
+                            display_iteration=step,
+                        )
+                elif (iteration > 0 and iteration % self.log_interval == 0) or iteration == length:
+                    telemetry.emit_log(split=split, iteration=iteration, length=length, loss=loss, loss_n=loss_n)
+
+            self._train_checkpoint_ready = True
+            step = state.global_step
+            # A rejected window cannot renew the split's retry allowance.
+            if step > before:
+                state.empty_passes = 0
+            if step > before and step != total_steps:
+                evaluated = self._maybe_evaluate_during_training(evaluate_splits)
+                if (
+                    step_mode
+                    and not evaluated
+                    and self.checkpoint_interval > 0
+                    and step % self.checkpoint_interval == 0
+                ):
+                    self.save_checkpoint(save_best=not self._training_evaluation_enabled)
 
         if (
-            length is None
+            not step_mode
+            and length is None
             and self.log_interval > 0
             and telemetry.last_iteration is not None
             and telemetry.last_iteration != telemetry.last_print_iteration
         ):
-            assert telemetry.last_iteration is not None
             telemetry.emit_log(
                 split=split,
                 iteration=telemetry.last_iteration,
-                length=length,
-                loss=last_loss,
-                loss_n=last_loss_n,
+                length=None,
+                loss=loss,
+                loss_n=loss_n,
                 reset_peak_stats=False,
             )
         result = self.get_epoch_result()
         telemetry.finalize_result(result, elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time)
-        self._epoch_loss = None
+        state.active_split = None
+        state.empty_passes = 0
         return result
+
+    def _complete_step_round(self, pending_splits: Sequence[str] = ()) -> None:
+        """Commit the round cursor only after its scheduler succeeds."""
+        state = self.train_state
+        self._step_epoch_scheduler(self._epoch_results, pending_splits=pending_splits)
+        state.epoch += 1
+        state.epoch_start_step = None
+        state.step_mode_split_index = 0
 
     def train_steps(
         self,
@@ -2971,208 +3057,80 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         total_steps = self.steps
         if total_steps is None:
             raise ValueError("cannot run step-mode training: config.steps could not be resolved")
+        self._prepare_train_samplers(train_splits)
         self._begin_optimizer_window()
         print(f"train: step mode start global_step={self.train_state.global_step} steps={total_steps}")
-        periodic = self._training_evaluation_enabled
-        result = RoundDict()
-        step_mode_iterators: dict[str, Iterator[tuple[int, Any, bool]] | None] = dict.fromkeys(train_splits)
-        step_mode_sampler_epochs = self.train_state.sampler_epochs
+        state = self.train_state
+        iterators: dict[str, Iterator] = {}
         for split in train_splits:
-            step_mode_sampler_epochs.setdefault(split, self.train_state.epoch)
-        while self.train_state.global_step < total_steps:
+            state.sampler_epochs.setdefault(split, state.epoch)
+        while state.global_step < total_steps or state.epoch_in_progress:
             self.supervisor.maybe_handle_termination_signal()
-            round_start_step = self.train_state.global_step
-            plan_epoch = self.train_state.epoch
-            restart_round = False
-            round_finished_restored_split = False
-            round_result = RoundDict()
-            total_train_splits = len(train_splits)
-            for split_index, split in enumerate(train_splits):
-                if split_index < self.train_state.step_mode_split_index:
-                    continue
-                self.supervisor.maybe_handle_termination_signal()
-                self.mode = RunnerMode.train
-                self.split = split
-                remaining = total_steps - self.train_state.global_step
-                if remaining <= 0:
-                    break
-                loader = self.dataloaders[split]
-                remaining_splits = total_train_splits - split_index
-                split_steps = self._step_mode_split_budget(
-                    remaining_steps=remaining,
-                    remaining_splits=remaining_splits,
-                    loader=loader,
-                )
-                if split_steps <= 0:
-                    break
-                start_global_step = self.train_state.global_step
-                target_global_step = self.train_state.step_mode_target or start_global_step + split_steps
-                # A checkpoint can be saved by the last update of a split,
-                # before the loop clears its target and advances the round.
-                round_finished_restored_split |= target_global_step <= start_global_step
-                self.train_state.step_mode_split_index = split_index
-                self.train_state.step_mode_target = target_global_step
-                self.meters.reset()
-                self.metrics = self.train_metrics
-                if self.metrics is not None:
-                    self.metrics.reset()
-                telemetry = LoopTelemetry(self, start_time=self.loop_time())
-                self._reset_accumulation_normalization()
-                if self.optimizer_container is not None:
-                    self.optimizer_container.zero_grad()
-                elif self.optimizer is not None:
-                    self.optimizer.zero_grad()
-                checkpoint_cadence = self.checkpoint_interval
-                batch_iteration = -1
-                empty_passes = 0
-
-                while self.train_state.global_step < target_global_step:
-                    self.supervisor.maybe_handle_termination_signal()
-                    generation = getattr(self, "_dataloader_state_generation", 0)
-                    # Quorum can restore newer progress as well as model and
-                    # loader state. Revalidate this plan before any iterator
-                    # creation or fetch; the generator's begin is idempotent.
-                    self._begin_optimizer_window()
-                    if getattr(self, "_dataloader_state_generation", 0) != generation:
-                        # Healing can reload only some local ranks, even when
-                        # their shared training plan is unchanged. Invalidate
-                        # local loader caches without changing collective loop
-                        # ordering on the ranks that did not need recovery.
-                        step_mode_iterators = dict.fromkeys(train_splits)
-                        step_mode_sampler_epochs = self.train_state.sampler_epochs
-                        for train_split in train_splits:
-                            step_mode_sampler_epochs.setdefault(train_split, self.train_state.epoch)
-                    if (
-                        self.train_state.global_step >= total_steps
-                        or self.train_state.epoch != plan_epoch
-                        or self.train_state.step_mode_split_index != split_index
-                        or self.train_state.step_mode_target != target_global_step
-                    ):
-                        restart_round = True
-                        break
-                    if self.train_state.global_step >= target_global_step:
-                        break
-                    batch: tuple[int, Any, bool] | None = None
-                    iterator = step_mode_iterators[split]
-                    while True:
-                        if iterator is None:
-                            self._set_loader_epoch(loader, step_mode_sampler_epochs[split])
-                            iterator = self._iter_train_batches(loader)
-                            step_mode_iterators[split] = iterator
-                        try:
-                            batch = next(iterator)
-                            break
-                        except StopIteration:
-                            iterator = None
-                            step_mode_iterators[split] = None
-                            step_mode_sampler_epochs[split] += 1
-                            # A restored cursor can be at the tail of a pass. Try one
-                            # fresh pass before yielding a weightless split to the next.
-                            empty_passes += 1
-                            if empty_passes >= 2:
-                                break
-                    if batch is None:
-                        break
-                    _, data, will_flush = batch
-                    batch_iteration += 1
-                    self.supervisor.maybe_handle_termination_signal()
-                    step_before = self.train_state.global_step
-                    self._train_window_will_flush = will_flush
-                    try:
-                        with self._loss_batch(data) as loss_batch:
-                            _, loss = self.train_step(data)
-                    finally:
-                        self._train_window_will_flush = False
-                    loss, loss_n = self._reported_loss(loss_batch, loss, data)
-                    self._train_checkpoint_ready = will_flush
-                    self.supervisor.mark_heartbeat_progress()
-                    self.supervisor.maybe_handle_termination_signal()
-                    current_time = self.loop_time()
-                    if self.scheduler is not None and hasattr(self.scheduler, "get_last_lr"):
-                        self.meters.lr.update(self.scheduler.get_last_lr()[0])
-                    if loss is not None:
-                        self._update_loss_meter(loss, loss_n)
-                    telemetry.observe(iteration=batch_iteration, data=data, current_time=current_time)
-
-                    step_after = self.train_state.global_step
-                    # A nonempty window can still be rejected by AMP or TorchFT.
-                    if will_flush and not self._last_window_empty:
-                        empty_passes = 0
-                    evaluated = step_after > step_before and self._maybe_evaluate_during_training(evaluate_splits)
-                    if (
-                        not evaluated
-                        and checkpoint_cadence > 0
-                        and step_after != step_before
-                        and step_after % checkpoint_cadence == 0
-                    ):
-                        self.save_checkpoint(save_best=False) if periodic else self.save_checkpoint()
-
-                    global_step = step_after if step_after != step_before else None
-                    is_log_step = (
-                        self.log_interval > 0
-                        and global_step is not None
-                        and global_step > 0
-                        and global_step % self.log_interval == 0
+            if state.epoch_start_step is None:
+                state.epoch_start_step = state.global_step
+            epoch = state.epoch
+            index = state.step_mode_split_index
+            if index < len(train_splits) and (state.global_step < total_steps or state.step_mode_target):
+                split = train_splits[index]
+                if not state.step_mode_target:
+                    budget = self._step_mode_split_budget(
+                        remaining_steps=total_steps - state.global_step,
+                        remaining_splits=len(train_splits) - index,
+                        loader=self.dataloaders[split],
                     )
-                    is_boundary_step = global_step in (target_global_step, total_steps)
-                    if self.log_interval > 0 and global_step is not None and (is_log_step or is_boundary_step):
-                        telemetry.emit_log(
-                            split=split,
-                            iteration=batch_iteration,
-                            length=total_steps,
-                            loss=loss,
-                            loss_n=loss_n,
-                            display_iteration=global_step,
-                        )
-
-                if restart_round:
-                    break
-                round_result[split] = self.get_epoch_result()
-                telemetry.finalize_result(
-                    round_result[split], elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time
-                )
-                self.train_state.step_mode_split_index = split_index + 1
-                self.train_state.step_mode_target = 0
-                self.supervisor.maybe_handle_termination_signal()
-
-            if restart_round:
-                step_mode_iterators = dict.fromkeys(train_splits)
-                step_mode_sampler_epochs = self.train_state.sampler_epochs
-                for split in train_splits:
-                    step_mode_sampler_epochs.setdefault(split, self.train_state.epoch)
+                    state.step_mode_target = state.global_step + budget
+                target = state.step_mode_target
+                split_result = self._train_split(split, evaluate_splits, iterators=iterators, total_steps=total_steps)
+                if (epoch, index, target) != (state.epoch, state.step_mode_split_index, state.step_mode_target):
+                    # A healed replica already supplied the next action.
+                    continue
+                self._epoch_results[split] = split_result
+                state.step_mode_split_index += 1
+                state.step_mode_target = 0
                 continue
-            if self.train_state.global_step == round_start_step and not round_finished_restored_split:
-                remaining_steps = total_steps - self.train_state.global_step
+
+            # Reset the cursor even on a weightless pass. Both an in-memory
+            # retry and a resume from latest must be able to consume new data.
+            if state.global_step == state.epoch_start_step:
+                state.epoch_start_step = None
+                state.step_mode_split_index = 0
+                self._epoch_results = RoundDict()
                 warn(
                     f"step-mode training made no progress after one full split pass "
-                    f"(target={total_steps}, reached={self.train_state.global_step}, remaining={remaining_steps})",
+                    f"(target={total_steps}, reached={state.global_step}, remaining={total_steps - state.global_step})",
                     RuntimeWarning,
                     stacklevel=2,
                 )
+                self.save_checkpoint(save_best=False, last_step=True)
+                return self.results
+            if state.global_step >= total_steps:
                 break
-            self._step_epoch_scheduler(round_result)
-            result = round_result
-            self.train_state.epoch += 1
-            self.train_state.step_mode_split_index = 0
-            self.train_state.step_mode_target = 0
-        remaining_steps = total_steps - self.train_state.global_step
-        if remaining_steps > 0:
-            warn(
-                f"step-mode training finished with {remaining_steps} step(s) remaining "
-                f"(target={total_steps}, reached={self.train_state.global_step})",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        if periodic:
-            self._maybe_evaluate_during_training(evaluate_splits, force=True, checkpoint=False)
-            row = self.results.get(self.train_state.global_step, {})
-            result.update({split: row[split] for split in evaluate_splits if split in row})
-        else:
-            for split in evaluate_splits:
-                result[split] = self.evaluate_steps(split=split)
-        self.append_result(result, index=self.train_state.global_step)
-        self.save_result()
-        self.save_checkpoint(last_step=True)
+            try:
+                self._complete_step_round(evaluate_splits)
+            except BaseException:
+                # An in-memory retry recreates the local iterator dictionary.
+                # Reopen unfinished passes at their current sample positions.
+                self.load_dataloaders(self._checkpoint_dataloader_state())
+                raise
+            self._epoch_results = RoundDict()
+
+        # Final validation supplies metrics to the scheduler. Keep the row and
+        # cursor checkpointable until both operations have succeeded.
+        if not self._epoch_results:
+            return self.results
+        result = self._epoch_results
+        self._train_checkpoint_ready = False
+        try:
+            self._finish_training_evaluation(result, evaluate_splits, step_mode=True)
+            if state.epoch_in_progress:
+                self._complete_step_round()
+            self.append_result(result, index=state.global_step)
+            self.save_result()
+            self._epoch_results = RoundDict()
+            self.save_checkpoint(last_step=True)
+        finally:
+            self._train_checkpoint_ready = True
+        self.supervisor.maybe_handle_termination_signal()
         self.save_model_checkpoint()
         return self.results
 
@@ -3269,169 +3227,56 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         print(self.format_epoch_result(result, epochs=display_epoch))
         return result
 
-    def _evaluate_batch(self, data: Any):
-        """A worker may return the padding batch early or after a cursor restore."""
-        padding = isinstance(data, _PaddingBatch)
-        metrics = self.metrics
-        if padding:
-            data = data.data
-            self._evaluation_padding = True
-            self.metrics = None
-        try:
-            with self._loss_batch(data) as batch:
-                pred, loss = self.evaluate_step(data)
-            loss, loss_n = self._reported_loss(batch, loss, data, pred)
-        finally:
-            if padding:
-                self._evaluation_padding = False
-                self.metrics = metrics
-        if padding and loss is not None:
-            return torch.zeros_like(loss), 0.0
-        return loss, loss_n
-
-    @torch.inference_mode()
     def evaluate_epoch(self, split: str = "val") -> RoundDict:
-        """
-        Run one full dataloader pass for an evaluation split.
+        """Evaluate the remaining batches of a split and log at the current epoch."""
+        index = getattr(self, "_evaluation_result_index", self.train_state.epoch)
+        return self._evaluate(split, steps=None, index=index)
 
-        Sets evaluation mode, resets meters/evaluation metrics, runs
-        `evaluate_step` for every batch under inference mode, emits step logs,
-        and writes the split result at the current epoch index.
-
-        **Called when:** `evaluate` or `train_epochs` evaluates a split.
-
-        Args:
-            split: Evaluation split name.
-
-        Returns:
-            Epoch-level metric mapping for this split.
-
-        **Side effects:** updates evaluation meters/metrics, emits logs, writes
-        scalar results, and records telemetry. It does not update optimizer or
-        training progress counters.
-        """
-        loader = self.dataloaders[split]
-        loader_length = self._loader_length(loader)
-        length = loader_length - 1 if loader_length is not None else None
-
-        last_loss: torch.Tensor | None = None
-        last_loss_n: float | None = None
-        self.mode = RunnerMode.evaluate
-        self.split = split
-        self.meters = AverageMeters()
-        self.metrics = self.evaluate_metrics
-        if self.metrics is not None:
-            self.metrics.reset()
-        telemetry = LoopTelemetry(self, start_time=self.loop_time())
-        consumed = 0
-        for iteration, data in enumerate(loader):
-            consumed = iteration + 1
-            self.supervisor.maybe_handle_termination_signal()
-            loss, loss_n = self._evaluate_batch(data)
-            self.supervisor.mark_heartbeat_progress()
-            self.supervisor.maybe_handle_termination_signal()
-            current_time = self.loop_time()
-            if loss is not None:
-                self._update_loss_meter(loss, loss_n)
-            telemetry.observe(
-                iteration=iteration,
-                data=data,
-                current_time=current_time,
-            )
-            self.supervisor.maybe_collect_garbage(iteration + 1, scope=f"evaluate:{split}")
-
-            if self.log_interval > 0 and (
-                (iteration > 0 and iteration % self.log_interval == 0) or iteration == length
-            ):
-                telemetry.emit_log(split=split, iteration=iteration, length=length, loss=loss, loss_n=loss_n)
-            last_loss = loss
-            last_loss_n = loss_n
-
-        if (
-            length is None
-            and self.log_interval > 0
-            and telemetry.last_iteration is not None
-            and telemetry.last_iteration != telemetry.last_print_iteration
-        ):
-            assert telemetry.last_iteration is not None
-            telemetry.emit_log(
-                split=split,
-                iteration=telemetry.last_iteration,
-                length=length,
-                loss=last_loss,
-                loss_n=last_loss_n,
-                reset_peak_stats=False,
-            )
-        result = self.get_epoch_result()
-        telemetry.finalize_result(
-            result, elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time, steps=consumed
-        )
-        self.write_result(result, split, getattr(self, "_evaluation_result_index", self.train_state.epoch))
-        return result
-
-    @torch.inference_mode()
     def evaluate_steps(self, split: str = "val", steps: int | None = None) -> RoundDict:
-        """
-        Run bounded evaluation steps on one split.
-
-        Used by step-mode training to evaluate a small fixed number of batches
-        without requiring a full evaluation pass.
-
-        **Called when:** `train_steps` evaluates configured splits after the
-        step budget finishes, or user code requests bounded evaluation.
-
-        Args:
-            split: Evaluation split name.
-            steps: Number of batches to evaluate. When `None`, defaults to `max(self.steps // 20, 1)`.
-
-        Returns:
-            Step-bounded evaluation metrics.
-
-        Raises:
-            ValueError: step budget cannot be inferred, `steps` is negative, or
-                the dataloader exhausts before the requested number of steps.
-
-        **Side effects:** writes scalar results at `train_state.global_step`.
-        """
+        """Evaluate exactly `steps` batches, defaulting to 5% of the training budget."""
         if steps is None:
-            total_steps = self.steps
-            if total_steps is None:
+            budget = self.steps
+            if budget is None:
                 raise ValueError("cannot infer evaluation steps: step budget is unavailable; pass `steps`")
-            steps = max(total_steps // 20, 1)
+            steps = max(budget // 20, 1)
         if steps < 0:
             raise ValueError(f"invalid steps: expected a non-negative value, got {steps}")
-        loader = self.dataloaders[split]
-        length = steps - 1
+        return self._evaluate(split, steps=steps, index=self.train_state.global_step)
 
+    @torch.inference_mode()
+    def _evaluate(self, split: str, *, steps: int | None, index: int) -> RoundDict:
+        loader = self.dataloaders[split]
+        total = self._loader_length(loader) if steps is None else steps
+        length = None if total is None else total - 1
         self.mode = RunnerMode.evaluate
         self.split = split
-        if steps == 0:
-            self.meters = AverageMeters()
-            self.metrics = self.evaluate_metrics
-            if self.metrics is not None:
-                self.metrics.reset()
-            result = self.get_epoch_result()
-            self.write_result(result, split, self.train_state.global_step)
-            return result
-
+        self._loss_reporting_reduction = None
         self.meters = AverageMeters()
         self.metrics = self.evaluate_metrics
         if self.metrics is not None:
             self.metrics.reset()
+
         telemetry = LoopTelemetry(self, start_time=self.loop_time())
         consumed = 0
-        batches = loader if steps is None else islice(loader, steps)
+        loss = loss_n = None
+        batches = islice(self._loop_batches(loader), steps) if steps != 0 else ()
         for iteration, data in enumerate(batches):
             consumed = iteration + 1
             self.supervisor.maybe_handle_termination_signal()
-            loss, loss_n = self._evaluate_batch(data)
+            padding = isinstance(data, _IndexedBatch) and not data.indices
+            if isinstance(data, _IndexedBatch):
+                data = data.data
+            with self._loss_batch(data) as batch:
+                if padding:
+                    batch.weight = 0.0
+                pred, loss = self.evaluate_step(data)
+            loss, loss_n = self._reported_loss(batch, loss, data, pred)
             self.supervisor.mark_heartbeat_progress()
             self.supervisor.maybe_handle_termination_signal()
-            current_time = self.loop_time()
             if loss is not None:
                 self._update_loss_meter(loss, loss_n)
-            telemetry.observe(iteration=iteration, data=data, current_time=current_time)
-            self.supervisor.maybe_collect_garbage(iteration + 1, scope=f"evaluate:{split}")
+            telemetry.observe(iteration=iteration, data=None if padding else data, current_time=self.loop_time())
+            self.supervisor.maybe_collect_garbage(consumed, scope=f"evaluate:{split}")
 
             if self.log_interval > 0 and (
                 (iteration > 0 and iteration % self.log_interval == 0) or iteration == length
@@ -3442,11 +3287,16 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             raise ValueError(
                 f"evaluate steps exhausted early on split '{split}': requested {steps} step(s), got {consumed}"
             )
+        if length is None and self.log_interval > 0 and consumed and telemetry.last_print_iteration != consumed - 1:
+            telemetry.emit_log(
+                split=split, iteration=consumed - 1, length=None, loss=loss, loss_n=loss_n, reset_peak_stats=False
+            )
         result = self.get_epoch_result()
-        telemetry.finalize_result(
-            result, elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time, steps=consumed
-        )
-        self.write_result(result, split, self.train_state.global_step)
+        if steps != 0:
+            telemetry.finalize_result(
+                result, elapsed_seconds=self.loop_time(sync=True) - telemetry.start_time, steps=consumed
+            )
+        self.write_result(result, split, index)
         return result
 
     @torch.inference_mode()
@@ -3554,54 +3404,53 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if not stream and loader_length is None and steps is None:
             raise ValueError("infer with stream=False requires `steps` for unsized loaders")
 
-        iterator = self._iter_infer_batches(loader, steps=steps, split=split)
-        if stream:
-            return iterator
-
         total = steps if steps is not None else loader_length
+        iterator = self._iter_infer_batches(loader, steps=steps, total=total, split=split)
+        if stream:
+            return (values for keys, values in iterator if keys is None or keys)
+
         output: list = []
-        for values in tqdm(iterator, total=total, disable=self.distributed and not self.is_main_process):
+        indices: list[int] | None = None
+        for keys, values in tqdm(iterator, total=total, disable=self.distributed and not self.is_main_process):
             output.extend(values)
+            if keys is not None:
+                if indices is None:
+                    indices = []
+                indices.extend(keys)
         if self.distributed:
-            output = self._gather_infer_predictions(loader, output)
+            return self._gather_infer_predictions(loader, output, indices)
         return output
 
-    def _gather_infer_predictions(self, loader: Any, output: list) -> list:
-        """
-        Gather sharded inference outputs to every rank and restore dataset order.
-
-        Under DDP the loader's `DistributedSampler` shards the split, so each rank's default `infer_step`
-        produces one prediction per sampled item. Pair each local output with its global sample index,
-        all-gather the `(index, output)` pairs across ranks, drop the sampler's duplicate padding (same
-        index seen twice -> identical output), and return the outputs in dataset order so every rank sees
-        the whole split.
-        """
-        import torch.distributed as dist
-
-        sampler = getattr(loader, "sampler", None)
-        if sampler is None or not dist.is_available() or not dist.is_initialized():
+    def _gather_infer_predictions(self, loader: Any, output: list, indices: list[int] | None) -> list:
+        """Restore dataset order using the actual rows consumed on each shard."""
+        if not dist.is_initialized():
             return output
-        indices = list(sampler)
-        if len(output) > len(indices):
-            raise ValueError(
-                "cannot gather distributed inference output: infer_step produced more predictions "
-                f"({len(output)}) than the local sampler has indices ({len(indices)})"
-            )
-        paired = list(zip(indices[: len(output)], output))
+        if indices is None:
+            # User-provided loaders may expose only their sampler.
+            sampler = getattr(loader, "sampler", None)
+            if sampler is None:
+                return output
+            indices = list(islice(sampler, len(output)))
         gathered: list = [None] * self.world_size
-        dist.all_gather_object(gathered, paired)
-        merged: dict = {}
-        for rank_pairs in gathered:
-            for index, value in rank_pairs:
-                merged[index] = value
+        dist.all_gather_object(gathered, (indices, output))
+        merged: dict[int, Any] = {}
+        for keys, values in gathered:
+            if len(values) > len(keys):
+                raise ValueError(
+                    "cannot gather distributed inference output: infer_step produced more predictions "
+                    f"({len(values)}) than the local sampler has indices ({len(keys)})"
+                )
+            merged.update(zip(keys, values))
         return [merged[index] for index in sorted(merged)]
 
-    def _iter_infer_batches(self, loader: Any, *, steps: int | None, split: str) -> Iterator[list[float]]:
-        batches = loader if steps is None else islice(loader, steps)
-        for iteration, data in enumerate(batches):
-            values = self.infer_step(data.data if isinstance(data, _PaddingBatch) else data)
+    def _iter_infer_batches(self, loader, *, steps, total, split):
+        for iteration, data in enumerate(islice(loader, steps)):
+            keys = None
+            if isinstance(data, _IndexedBatch):
+                data, keys = data
+            values = self.infer_step(data)
             self.supervisor.mark_heartbeat_progress()
-            yield values
+            yield keys, values if keys is None or keys else []
             self.supervisor.maybe_collect_garbage(iteration + 1, scope=f"infer:{split}")
 
     def _export_checkpoint_metadata(self, cls: type = dict) -> Mapping[str, Any]:
@@ -3633,14 +3482,18 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
     def _checkpoint_dataloader_state(self) -> Mapping[str, Any]:
         training = getattr(self, "_evaluation_training_dataloaders", None)
-        return super()._checkpoint_dataloader_state() if training is None else training
+        if training is not None:
+            return training
+        # StatefulDataLoader may initialize an iterator to report its state.
+        with self._preserve_training_rng():
+            return super()._checkpoint_dataloader_state()
 
     def _export_checkpoint_local_state(self) -> Mapping[str, Any]:
         """Snapshot replica-local resume state without gathering model/optimizer weights."""
         state = BaseRunner.state_dict(self)
         local = {"state": {"rng": state["state"]["rng"]}, "dataloaders": state["dataloaders"]}
-        if "epoch_loss" in state:
-            local["epoch_loss"] = state["epoch_loss"]
+        if "train_progress" in state:
+            local["train_progress"] = state["train_progress"]
         fault_tolerance = self.fault_tolerance
         if fault_tolerance is not None and fault_tolerance.enabled:
             state_dict = getattr(fault_tolerance, "state_dict", None)
@@ -3726,6 +3579,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             and self.rng_state.torch_cuda is not None
         ):
             torch.cuda.set_rng_state_all(self.rng_state.torch_cuda)
+
+    def load_dataloaders(self, state_dict: Mapping[str, Any] | None) -> None:
+        # Custom loaders may open iterators and draw worker seeds during restore.
+        with self._preserve_training_rng():
+            super().load_dataloaders(state_dict)
+        self._restored_loaders = set(state_dict or ())
 
     def load_checkpoint(self, checkpoint: Mapping | bytes | str | os.PathLike, *args, **kwargs) -> None:
         """
