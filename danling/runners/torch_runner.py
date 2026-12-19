@@ -176,6 +176,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     _accumulation_divisor_total: float | None = None
     _accumulation_mode: str | None = None
     _train_window_will_flush: bool = False
+    _last_window_empty: bool = False
     _optimizer_parameter_cache: OptimizerParameterCache | None = None
     _supports_torchft_runtime: bool = True
 
@@ -2107,6 +2108,22 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     )
             yield
 
+    @contextmanager
+    def _train_batch(self, data: Any) -> Iterator[Any]:
+        """Prepare the same loss weights for standalone and loop-driven steps."""
+        batch = self.to_device(data)
+        with self.train_context():
+            try:
+                # The outer loops also prepare these for custom train_step overrides.
+                if self._pending_loss_reduction is None:
+                    if self._pending_loss_normalizer is None:
+                        self._pending_loss_normalizer = self._get_loss_normalizer(data)
+                    self._pending_loss_reduction = self._get_loss_reduction(data)
+                yield batch
+            finally:
+                self._pending_loss_normalizer = None
+                self._pending_loss_reduction = None
+
     def train_step(self, data: Any) -> tuple[Any, torch.Tensor | None]:
         """
         Run one training micro-step.
@@ -2158,8 +2175,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         - `ParallelRunner` overrides this method when a pipeline schedule is
           set; the schedule owns micro-batching and loss reduction.
         """
-        data = self.to_device(data)
-        with self.train_context():
+        with self._train_batch(data) as data:
             if isinstance(data, Mapping):
                 inputs = data["input"]
                 target = data.get("target")
@@ -2340,7 +2356,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         grad_scale = self._gradient_scale_for_step()
         if grad_scale is not None:
             self._scale_optimizer_gradients(grad_scale)
-        empty_window = self._accumulation_is_empty()
+        # Record the global decision before the accumulation state is reset.
+        self._last_window_empty = self._accumulation_is_empty()
         max_grad_value = self.max_grad_value
         max_grad_norm = self.max_grad_norm
         skip_nonfinite_grad = self.skip_nonfinite_grad
@@ -2349,9 +2366,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if skip_nonfinite_grad or self.grad_scaler is not None or fault_tolerant:
             has_nonfinite_grad = self._optimizer_has_nonfinite_grad()
             has_nonfinite_grad = self._sync_optimizer_skip_decision(has_nonfinite_grad)
-        commit = not has_nonfinite_grad and not empty_window
+        commit = not has_nonfinite_grad and not self._last_window_empty
         if fault_tolerant and self.fault_tolerance is not None:
-            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not empty_window
+            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not self._last_window_empty
         if not commit:
             self._zero_optimizer_grad()
             self._update_grad_scaler(overflow=has_nonfinite_grad, committed=False)
@@ -2878,6 +2895,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     self.optimizer.zero_grad()
                 checkpoint_cadence = self.checkpoint_interval
                 batch_iteration = -1
+                empty_passes = 0
 
                 while self.train_state.global_step < target_global_step:
                     self.supervisor.maybe_handle_termination_signal()
@@ -2907,18 +2925,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                         break
                     batch: tuple[int, Any, bool] | None = None
                     iterator = step_mode_iterators[split]
-                    recreated = 0
                     while True:
                         if iterator is None:
-                            # A restored cursor can already be at the end of
-                            # its pass before this process creates an iterator.
-                            # Allow that pass to finish, then try one fresh pass.
-                            if recreated >= 2:
-                                break
                             self._set_loader_epoch(loader, step_mode_sampler_epochs[split])
                             iterator = self._iter_train_batches(loader)
                             step_mode_iterators[split] = iterator
-                            recreated += 1
                         try:
                             batch = next(iterator)
                             break
@@ -2926,6 +2937,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                             iterator = None
                             step_mode_iterators[split] = None
                             step_mode_sampler_epochs[split] += 1
+                            # A restored cursor can be at the tail of a pass. Try one
+                            # fresh pass before yielding a weightless split to the next.
+                            empty_passes += 1
+                            if empty_passes >= 2:
+                                break
                     if batch is None:
                         break
                     _, data, will_flush = batch
@@ -2955,6 +2971,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     telemetry.observe(iteration=batch_iteration, data=data, current_time=current_time)
 
                     step_after = self.train_state.global_step
+                    # A nonempty window can still be rejected by AMP or TorchFT.
+                    if will_flush and not self._last_window_empty:
+                        empty_passes = 0
                     evaluated = step_after > step_before and self._maybe_evaluate_during_training(evaluate_splits)
                     if (
                         not evaluated

@@ -1743,7 +1743,8 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
-    def test_token_weighted_loss(self) -> None:
+    @pytest.mark.parametrize("direct", [False, True])
+    def test_token_weighted_loss(self, direct) -> None:
         runner = WeightedLossRunner({"logging.enabled": False, "accum_steps": 2, "logging.interval": 0})
         runner.dataloaders["train"] = [
             (torch.ones((1, 1)), torch.zeros((1, 1))),
@@ -1751,10 +1752,14 @@ class TestTorchRunnerEpochExecution:
         ]
 
         try:
-            result = runner.train_epoch("train")
+            if direct:
+                for batch in runner.dataloaders["train"]:
+                    runner.train_step(batch)
+            else:
+                result = runner.train_epoch("train")
+                assert result["loss"] == pytest.approx(7.0)
             assert runner.model is not None
             assert runner.unwrap(runner.model).weight.detach().item() == pytest.approx(-0.4)
-            assert result["loss"] == pytest.approx(7.0)
             assert runner.train_state.global_step == 1
         finally:
             runner.close()
@@ -1796,6 +1801,12 @@ class TestTorchRunnerEpochExecution:
             assert runner.unwrap(runner.model).weight.detach().item() == pytest.approx(-1.24)
         finally:
             runner.close()
+
+    def test_zero_weight_direct_step(self, runner_factory) -> None:
+        runner = runner_factory({"device": "cpu"}, runner_type=WeightedLossRunner)
+        runner.train_step({"input": torch.ones(1, 1), "target": torch.zeros(1, 1), "loss_normalizer": 0.0})
+        assert runner.train_state.global_step == 0
+        torch.testing.assert_close(runner.model.weight, torch.ones(1, 1))
 
     def test_explicit_loss_normalizer(self) -> None:
         runner = WeightedLossRunner({"logging.enabled": False, "accum_steps": 2})
@@ -2382,6 +2393,22 @@ class TestTorchRunnerStepExecution:
             assert capsys.readouterr().out.count("training on train [2/2]") == 1
         finally:
             runner.close()
+
+    @pytest.mark.parametrize("next_split", [False, True])
+    def test_zero_weight_split(self, runner_factory, next_split):
+        runner = runner_factory({"device": "cpu", "steps": 1, "ckpt.enabled": False}, runner_type=WeightedLossRunner)
+        batch = {"input": torch.ones(1, 1), "target": torch.zeros(1, 1)}
+        runner.dataloaders["empty"] = [{**batch, "loss_normalizer": 0.0}]
+        if next_split:
+            runner.dataloaders["valid"] = [batch]
+            runner.train_steps(["empty", "valid"], [])
+            assert runner.train_state.global_step == 1
+            torch.testing.assert_close(runner.model.weight, torch.tensor([[0.8]]))
+        else:
+            with pytest.warns(RuntimeWarning, match="no progress"):
+                runner.train_steps(["empty"], [])
+            assert runner.train_state.global_step == 0
+            torch.testing.assert_close(runner.model.weight, torch.ones(1, 1))
 
     def test_shared_split_budget(self, tmp_path: Path) -> None:
         runner = StreamingEpochRunner(

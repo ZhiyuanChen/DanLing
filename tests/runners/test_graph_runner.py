@@ -77,8 +77,9 @@ def test_train_step_matches_eager_update() -> None:
         graph.close()
 
 
+@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("empty_first", [False, True])
-def test_zero_weight_discards_nonfinite_vjp(empty_first) -> None:
+def test_zero_weight_discards_nonfinite_vjp(empty_first, direct) -> None:
     runner = Runner({"device": "cpu", "logging.enabled": False, "accum_steps": 2, "logging.interval": 0})
     try:
         runner.model.double()
@@ -97,10 +98,14 @@ def test_zero_weight_discards_nonfinite_vjp(empty_first) -> None:
             runner.criterion(runner.model(valid["input"]), valid["target"]), runner.model.weight
         )[0]
         runner.dataloaders["train"] = [empty, valid] if empty_first else [valid, empty]
-        result = runner.train_epoch()
+        if direct:
+            for batch in runner.dataloaders["train"]:
+                runner.train_step(batch)
+        else:
+            result = runner.train_epoch()
+            assert torch.isfinite(torch.tensor(result["loss"]))
         torch.testing.assert_close(runner.model.weight, initial - 0.1 * gradient, rtol=1e-12, atol=1e-12)
         assert runner.train_state.global_step == 1
-        assert torch.isfinite(torch.tensor(result["loss"]))
     finally:
         runner.close()
 

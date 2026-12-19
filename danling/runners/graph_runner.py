@@ -326,8 +326,7 @@ class GraphRunner(TorchRunner):
         accumulation counters, optimizer stepping, logging, and checkpoint cadence
         stay in the Python runner loop.
         """
-        data = self.to_device(data)
-        with self.train_context():
+        with self._train_batch(data) as data:
             inputs, target = self._split_train_batch(data)
             zero_weight = self._pending_loss_normalizer == 0
             loss_scale = torch.tensor(float(self._loss_scale_for_backward()), dtype=torch.float64, device=self.device)
