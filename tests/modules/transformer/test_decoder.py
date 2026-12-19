@@ -49,6 +49,19 @@ class TestDecoderLayer:
 
 
 class TestDecoder:
+    @pytest.mark.parametrize("need_weights", [False, True])
+    def test_checkpoint_frozen_inputs(self, need_weights):
+        decoder = TransformerDecoder(TransformerDecoderLayer(8, 2), num_layers=2)
+        target, memory = torch.randn(2, 3, 8), torch.randn(2, 5, 8)
+
+        def run(checkpoint):
+            torch.manual_seed(42)
+            output, weights = decoder(target, memory, need_weights=need_weights, gradient_checkpoint=checkpoint)
+            gradients = torch.autograd.grad(output.sin().sum(), tuple(decoder.parameters()))
+            return output, weights, gradients
+
+        torch.testing.assert_close(run(True), run(False))
+
     def test_weights(self, decoder_layer):
         decoder = TransformerDecoder(decoder_layer, num_layers=2)
         target = torch.randn(2, 3, 8)
