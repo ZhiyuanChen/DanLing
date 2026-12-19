@@ -2935,6 +2935,16 @@ class TestOneHot:
 
 class TestPad:
 
+    def test_zero_padding(self, device):
+        parts = [torch.arange(length, device=device, dtype=torch.float32, requires_grad=True) for length in (3, 5)]
+        source = NT(parts)
+        output = F.pad(source, (0, 0))
+        output.add_(1)
+        torch.testing.assert_close(source.unbind(), parts)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().square().sum(), parts), [2 * (part + 1) for part in parts]
+        )
+
     def test_pad(self, device, float_dtype):
         nt = NT(
             [
