@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from torch import distributed as dist
@@ -49,9 +49,9 @@ class FTDataLoaderCheckpointer:
     def checkpoint_id(self, checkpoint_name: str) -> str:
         return os.path.join(self.root_dir(), checkpoint_name)
 
-    def root_dir(self) -> str:
+    def root_dir(self, checkpoint_dir: str | None = None) -> str:
         prefix = str(self.runner.config.get("ckpt.dataloader_checkpoint.prefix", "dataloader-replica"))
-        return os.path.join(self.runner.workspace.checkpoint_dir, f"{prefix}-{self.replica_id()}")
+        return os.path.join(checkpoint_dir or self.runner.workspace.checkpoint_dir, f"{prefix}-{self.replica_id()}")
 
     def replica_id(self) -> str:
         configured = self.runner.config.get("ckpt.dataloader_checkpoint.replica_id")
@@ -115,8 +115,10 @@ class FTDataLoaderCheckpointer:
         if checkpoint_id is None:
             return None
 
-        checkpoint_name = os.path.basename(os.path.normpath(os.fsdecode(checkpoint_id)))
-        ft_checkpoint_id = self.checkpoint_id(checkpoint_name)
+        # Generation names can coincide across workspaces. Read the replica
+        # snapshot beside the resolved checkpoint, including on external resumes.
+        checkpoint_dir, checkpoint_name = os.path.split(os.path.normpath(os.fsdecode(checkpoint_id)))
+        ft_checkpoint_id = os.path.join(self.root_dir(checkpoint_dir), checkpoint_name)
         if not os.path.exists(os.path.join(ft_checkpoint_id, ".metadata")):
             return None
 
@@ -132,12 +134,11 @@ class FTDataLoaderCheckpointer:
         task = self.build_task(checkpoint_name=checkpoint_name, track_for_retention=False)
         if task is None:
             return None
-        no_dist = not (dist.is_available() and dist.is_initialized())
         if is_local_state:
             state = TorchDistributedCheckpointManager.load_rank_local_state(task.state, ft_checkpoint_id)
         else:
             state = dict(self.state_dict())
-            dcp.load(state, checkpoint_id=ft_checkpoint_id, no_dist=no_dist)
+            dcp.load(state, checkpoint_id=ft_checkpoint_id, no_dist=task.no_dist)
             state = {"dataloaders": state}
 
         load_state_dict_fn = getattr(self.runner, "load_dataloaders", None)
@@ -152,14 +153,10 @@ class FTDataLoaderCheckpointer:
 class TorchFTCheckpointManager(TorchDistributedCheckpointManager):
     """Torch DCP checkpoint manager with per-replica dataloader checkpoints for TorchFT."""
 
-    _async_dataloader_tasks: dict[str, FTDataLoaderCheckpointTask]
-    _dataloader_checkpoint_retention_history: deque[str]
-
     def __init__(self, runner: Any) -> None:
         super().__init__(runner)
         self._dataloader_checkpointer = FTDataLoaderCheckpointer(self.runner)
-        self._async_dataloader_tasks = {}
-        self._dataloader_checkpoint_retention_history = deque()
+        self._dataloader_checkpoint_retention_history: deque[str] = deque()
 
     def save_checkpoint(
         self,
@@ -178,60 +175,42 @@ class TorchFTCheckpointManager(TorchDistributedCheckpointManager):
             return
 
         async_mode = self.checkpoint_async_mode()
-        pointers, reliable = self._build_checkpoint_pointers(name=name, epochs=epochs, save_best=save_best)
-        dataloader_task, should_continue = self._prepare_dataloader_checkpoint_task(
+        pointers = self._build_checkpoint_pointers(name=name, epochs=epochs, update_best=should_update_best)
+        if pointers is None:
+            return
+        dataloader_task = self._dataloader_checkpointer.build_task(
             checkpoint_name=pointers.target_name,
             track_for_retention=pointers.track_for_retention,
-            async_mode=async_mode,
         )
-        if not should_continue:
-            return
+        if dataloader_task is not None and async_mode != "disabled":
+            snapshot = self._snapshot_payload(dataloader_task.state)
+            group = None if dataloader_task.no_dist else self._ensure_async_process_group()
+            if not dataloader_task.no_dist and group is None:
+                exc = RuntimeError(
+                    "async dataloader checkpoints require a dedicated async checkpoint process group; "
+                    "set ckpt.dedicated_async_process_group=True or use ckpt.async_mode='disabled'"
+                )
+                self.record_checkpoint_failure(exc, target=pointers.target_name)
+                if self._should_save_full_checkpoint():
+                    self.purge_unpublished_target(pointers.checkpoint_id, pointers.target_name)
+                self.raise_checkpoint_error_if_requested()
+                return
+            dataloader_task = replace(dataloader_task, state=snapshot, process_group=group)
 
         if not self._should_save_full_checkpoint():
             if dataloader_task is not None:
-                if self._save_dataloader_checkpoint_task(dataloader_task):
-                    self._record_dataloader_checkpoint_success(dataloader_task)
-                self.raise_checkpoint_error_if_requested()
+                self._save_replica_only(dataloader_task)
             return
 
         task = TorchDistributedCheckpointTask(
             state=self.build_checkpoint_payload(last_step=last_step),
-            checkpoint_id=pointers.checkpoint_id,
             pointers=pointers,
             no_dist=not (dist.is_available() and dist.is_initialized()),
             async_mode=async_mode,
-            reliable=reliable,
+            reliable=last_step,
+            dataloader=dataloader_task,
         )
-
-        if async_mode != "disabled":
-            if dataloader_task is not None:
-                with self._lock:
-                    self._async_dataloader_tasks[pointers.target_name] = dataloader_task
-            self._enqueue_async_task(task)
-            return
-
-        try:
-            self._save_task(task, apply_pointers=False)
-        except Exception as exc:
-            self._on_checkpoint_task_failed(task, exc)
-            self.raise_checkpoint_error_if_requested()
-            return
-
-        if dataloader_task is not None and not self._save_dataloader_checkpoint_task(dataloader_task):
-            self.purge_unpublished_checkpoint(task)
-            self.raise_checkpoint_error_if_requested()
-            return
-
-        if self._is_io_rank():
-            try:
-                self.apply_pointer_updates(task.pointers)
-            except Exception as exc:
-                self._on_pointer_update_failed_for_dataloader_checkpoint(task, dataloader_task, exc)
-                self.raise_checkpoint_error_if_requested()
-                return
-
-        if dataloader_task is not None:
-            self._record_dataloader_checkpoint_success(dataloader_task)
+        self._submit_task(task)
 
     def load_checkpoint(self, checkpoint: bytes | str | os.PathLike) -> dict[str, Any]:
         checkpoint_id = self._resolve_checkpoint_id(checkpoint)
@@ -251,98 +230,36 @@ class TorchFTCheckpointManager(TorchDistributedCheckpointManager):
             return True
         return fault_tolerance.participating_rank() == 0
 
-    def _prepare_dataloader_checkpoint_task(
-        self,
-        *,
-        checkpoint_name: str,
-        track_for_retention: bool,
-        async_mode: str,
-    ) -> tuple[FTDataLoaderCheckpointTask | None, bool]:
-        task = self._dataloader_checkpointer.build_task(
-            checkpoint_name=checkpoint_name,
-            track_for_retention=track_for_retention,
-        )
-        if task is None:
-            return None, True
-        if async_mode == "disabled" or task.no_dist:
-            return task, True
-
-        process_group = self._ensure_async_process_group()
-        if process_group is not None:
-            return (
-                FTDataLoaderCheckpointTask(
-                    state=task.state,
-                    checkpoint_name=task.checkpoint_name,
-                    checkpoint_id=task.checkpoint_id,
-                    no_dist=task.no_dist,
-                    track_for_retention=task.track_for_retention,
-                    process_group=process_group,
-                ),
-                True,
-            )
-
-        exc = RuntimeError(
-            "async dataloader checkpoints require a dedicated async checkpoint process group; "
-            "set ckpt.dedicated_async_process_group=True or use ckpt.async_mode='disabled'"
-        )
-        self.record_checkpoint_failure(exc, target=task.checkpoint_name)
-        self.raise_checkpoint_error_if_requested()
-        return None, False
-
-    def _save_dataloader_checkpoint_task(self, task: FTDataLoaderCheckpointTask) -> bool:
+    def _save_replica_only(self, task: FTDataLoaderCheckpointTask) -> None:
         try:
             self._dataloader_checkpointer.save(task)
-        except Exception as exc:
+        except self._save_errors as exc:
             self.record_checkpoint_failure(exc, target=task.checkpoint_name)
-            self._purge_dataloader_checkpoint_task(task)
-            return False
-        return True
+            self.purge_path(task.checkpoint_id)
+        else:
+            self._record_dataloader_checkpoint_success(task)
+        self.raise_checkpoint_error_if_requested()
 
-    def _on_async_task_succeeded(self, task: TorchDistributedCheckpointTask) -> None:
-        dataloader_task = self._pop_async_dataloader_task(task)
-        try:
-            self._write_runner_config(task.checkpoint_id)
-        except Exception as exc:
-            self._on_checkpoint_task_failed(task, exc)
-            if dataloader_task is not None:
-                self._purge_dataloader_checkpoint_task(dataloader_task)
+    def _publish_task(self, task: TorchDistributedCheckpointTask) -> None:
+        if task.dataloader is not None:
+            self._dataloader_checkpointer.save(task.dataloader)
+        super()._publish_task(task)
+        if task.dataloader is not None:
+            self._record_dataloader_checkpoint_success(task.dataloader)
+
+    def _on_task_failed(self, task: TorchDistributedCheckpointTask, exc: BaseException) -> None:
+        super()._on_task_failed(task, exc)
+        if task.dataloader is None:
             return
-
-        if dataloader_task is not None and not self._save_dataloader_checkpoint_task(dataloader_task):
-            self.purge_unpublished_checkpoint(task)
-            return
-
-        if self._is_io_rank():
-            try:
-                self.apply_pointer_updates(task.pointers)
-            except Exception as exc:
-                self._on_pointer_update_failed_for_dataloader_checkpoint(task, dataloader_task, exc)
-                return
-
-        if dataloader_task is not None:
-            self._record_dataloader_checkpoint_success(dataloader_task)
-
-    def _on_checkpoint_task_failed(self, task: TorchDistributedCheckpointTask, exc: Exception) -> None:
-        dataloader_task = self._pop_async_dataloader_task(task)
-        super()._on_checkpoint_task_failed(task, exc)
-        if dataloader_task is not None:
-            self._purge_dataloader_checkpoint_task(dataloader_task)
-
-    def _on_async_task_dropped(self, task: TorchDistributedCheckpointTask) -> None:
-        dataloader_task = self._pop_async_dataloader_task(task)
-        self.purge_unpublished_checkpoint(task)
-        if dataloader_task is not None:
-            self._purge_dataloader_checkpoint_task(dataloader_task)
+        if self.is_target_published(task.pointers.target_name):
+            self._record_dataloader_checkpoint_success(task.dataloader)
+        else:
+            self.purge_path(task.dataloader.checkpoint_id)
 
     def _clear_drained_state(self) -> None:
         super()._clear_drained_state()
         with self._lock:
-            self._async_dataloader_tasks.clear()
             self._dataloader_checkpoint_retention_history.clear()
-
-    def _pop_async_dataloader_task(self, task: TorchDistributedCheckpointTask) -> FTDataLoaderCheckpointTask | None:
-        with self._lock:
-            return self._async_dataloader_tasks.pop(task.pointers.target_name, None)
 
     def _record_dataloader_checkpoint_success(self, task: FTDataLoaderCheckpointTask) -> None:
         if task.track_for_retention:
@@ -352,21 +269,8 @@ class TorchFTCheckpointManager(TorchDistributedCheckpointManager):
                 protected_entries=(self.read_pointer("latest"), self.read_pointer("best"), task.checkpoint_name),
             )
             for stale_target in to_delete:
-                self.enqueue_purge_path(self._dataloader_checkpointer.checkpoint_id(stale_target))
-
-    def _purge_dataloader_checkpoint_task(self, task: FTDataLoaderCheckpointTask) -> None:
-        self.purge_path(task.checkpoint_id)
-
-    def _on_pointer_update_failed_for_dataloader_checkpoint(
-        self,
-        task: TorchDistributedCheckpointTask,
-        dataloader_task: FTDataLoaderCheckpointTask | None,
-        exc: Exception,
-    ) -> None:
-        self._on_pointer_update_failed(task, exc)
-        if dataloader_task is None:
-            return
-        if self.is_target_published(task.pointers.target_name):
-            self._record_dataloader_checkpoint_success(dataloader_task)
-            return
-        self._purge_dataloader_checkpoint_task(dataloader_task)
+                # A forced latest save can leave all k historical pointers live.
+                if self.is_target_published(stale_target):
+                    self._dataloader_checkpoint_retention_history.append(stale_target)
+                else:
+                    self.enqueue_purge_path(self._dataloader_checkpointer.checkpoint_id(stale_target))

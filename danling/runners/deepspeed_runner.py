@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 from warnings import warn
 
@@ -59,6 +59,7 @@ class DeepSpeedRunner(TorchRunner):
     model: deepspeed.DeepSpeedEngine
     deepspeed_config: dict[str, Any]
     _supports_torchft_runtime: bool = False
+    _runner_owns_scheduler: bool = False
 
     def __init__(self, config) -> None:
         ds.check()
@@ -377,7 +378,7 @@ class DeepSpeedRunner(TorchRunner):
         client_state: dict = BaseRunner.state_dict(self, dict)  # type: ignore[assignment]
         client_state["ema"] = self.ema.state_dict() if self.ema else None
         client_state["scheduler"] = (
-            self.scheduler.state_dict() if getattr(self, "_runner_owns_scheduler", False) and self.scheduler else None
+            self.scheduler.state_dict() if self._runner_owns_scheduler and self.scheduler is not None else None
         )
         physical_tag, track_for_retention = self._resolve_physical_checkpoint_tag(
             name=name, epochs=epochs, should_update_best=should_update_best
@@ -408,64 +409,49 @@ class DeepSpeedRunner(TorchRunner):
             self._record_deepspeed_checkpoint_failure(exc, target=physical_tag)
             return
 
-        published_aliases: list[str] = []
-        try:
-            self._write_checkpoint_pointer("latest", physical_tag)
-        except Exception as exc:
-            self._record_deepspeed_checkpoint_failure(exc, target=physical_tag, alias="latest")
-            return
-        published_aliases.append("latest")
-
+        aliases = ["latest"]
         if name not in {"latest", physical_tag}:
-            try:
-                self._write_checkpoint_pointer(name, physical_tag)
-            except Exception as exc:
-                self.checkpoint_manager.record_checkpoint_success(
-                    target=physical_tag,
-                    aliases=tuple(published_aliases),
-                    emit=False,
-                )
-                self._record_deepspeed_checkpoint_failure(exc, target=physical_tag, alias=name)
-                return
-            published_aliases.append(name)
+            aliases.append(name)
+        if should_update_best and "best" not in aliases:
+            aliases.append("best")
 
-        if should_update_best:
+        for index, alias in enumerate(aliases):
             try:
-                self._write_checkpoint_pointer("best", physical_tag)
+                self._write_checkpoint_pointer(alias, physical_tag)
             except Exception as exc:
-                self.checkpoint_manager.record_checkpoint_success(
-                    target=physical_tag,
-                    aliases=tuple(published_aliases),
-                    emit=False,
-                )
-                self._record_deepspeed_checkpoint_failure(exc, target=physical_tag, alias="best")
+                if index:
+                    self.checkpoint_manager.record_checkpoint_success(
+                        target=physical_tag, aliases=tuple(aliases[:index]), emit=False
+                    )
+                self._record_deepspeed_checkpoint_failure(exc, target=physical_tag, alias=alias)
                 return
-            published_aliases.append("best")
 
         if track_for_retention:
             self._record_retained_deepspeed_checkpoint(physical_tag)
 
-        self.checkpoint_manager.record_checkpoint_success(target=physical_tag, aliases=tuple(published_aliases))
+        self.checkpoint_manager.record_checkpoint_success(target=physical_tag, aliases=tuple(aliases))
 
-    @staticmethod
-    def _resolve_deepspeed_checkpoint(checkpoint: bytes | str | os.PathLike) -> tuple[str, str]:
-        checkpoint_path = os.fsdecode(checkpoint)
+    @classmethod
+    def _checkpoint_targets(cls, path: str) -> Iterator[tuple[str, str]]:
+        """Resolve DanLing pointers before native DeepSpeed latest files or directories."""
+        if os.path.isfile(path):
+            yield os.path.dirname(path), cls._read_checkpoint_pointer(path)
+        elif os.path.isdir(path):
+            for name in ("latest.pointer", "latest"):
+                pointer = os.path.join(path, name)
+                if os.path.isfile(pointer):
+                    yield path, cls._read_checkpoint_pointer(pointer)
+                elif name == "latest" and os.path.isdir(pointer):
+                    yield path, name
+            yield os.path.split(path)
 
-        if os.path.isfile(checkpoint_path):
-            return os.path.dirname(checkpoint_path), DeepSpeedRunner._read_checkpoint_pointer(checkpoint_path)
-
-        if os.path.isdir(checkpoint_path):
-            latest_pointer = os.path.join(checkpoint_path, "latest.pointer")
-            if os.path.isfile(latest_pointer):
-                return checkpoint_path, DeepSpeedRunner._read_checkpoint_pointer(latest_pointer)
-            latest_file = os.path.join(checkpoint_path, "latest")
-            if os.path.isfile(latest_file):
-                return checkpoint_path, DeepSpeedRunner._read_checkpoint_pointer(latest_file)
-            if os.path.isdir(latest_file):
-                return checkpoint_path, "latest"
-            return os.path.dirname(checkpoint_path), os.path.basename(checkpoint_path)
-
-        raise FileNotFoundError(f"checkpoint path does not exist: {checkpoint_path!r}")
+    @classmethod
+    def _resolve_deepspeed_checkpoint(cls, checkpoint: bytes | str | os.PathLike) -> tuple[str, str]:
+        path = os.fsdecode(checkpoint)
+        target = next(cls._checkpoint_targets(path), None)
+        if target is None:
+            raise FileNotFoundError(f"checkpoint path does not exist: {path!r}")
+        return target
 
     def load_checkpoint(
         self,
@@ -504,24 +490,19 @@ class DeepSpeedRunner(TorchRunner):
         checkpoint_dir, checkpoint_tag = self._resolve_deepspeed_checkpoint(checkpoint)
         _, client_state = self.model.load_checkpoint(checkpoint_dir, tag=checkpoint_tag)
 
+        scheduler_status = "skipped"
         if client_state is not None:
             BaseRunner.load_state_dict(self, client_state)
             if self.ema is not None and client_state.get("ema") is not None:
                 self.load_ema(client_state["ema"], *args, **kwargs)
-            if getattr(self, "_runner_owns_scheduler", False) and client_state.get("scheduler") is not None:
+            if self._runner_owns_scheduler and client_state.get("scheduler") is not None:
                 self.load_scheduler(client_state["scheduler"], *args, **kwargs)
+                scheduler_status = "restored"
             if self.dataloaders or "dataloaders" in client_state:
                 self.load_dataloaders(client_state.get("dataloaders"))
 
         self.config.checkpoint = os.fsdecode(checkpoint)
         self.optimizer_container = None
-        scheduler_status = (
-            "restored"
-            if client_state is not None
-            and getattr(self, "_runner_owns_scheduler", False)
-            and client_state.get("scheduler") is not None
-            else "skipped"
-        )
         self.log_restore_summary(
             kind="checkpoint",
             source=checkpoint,
@@ -581,41 +562,14 @@ class DeepSpeedRunner(TorchRunner):
         *args,
         **kwargs,
     ) -> RunnerConfig:
-        if isinstance(checkpoint, Mapping):
-            return super().read_config(checkpoint, *args, **kwargs)
-
         if isinstance(checkpoint, (bytes, str, os.PathLike)):
-            checkpoint_path = os.fsdecode(checkpoint)
-
-            if os.path.isdir(checkpoint_path):
-                runner_yaml = os.path.join(checkpoint_path, "runner.yaml")
+            path = os.fsdecode(checkpoint)
+            runner_yaml = os.path.join(path, "runner.yaml")
+            if os.path.isfile(runner_yaml):
+                return RunnerConfig.from_yaml(runner_yaml, *args, **kwargs)
+            for directory, tag in cls._checkpoint_targets(path):
+                runner_yaml = os.path.join(directory, tag, "runner.yaml")
                 if os.path.isfile(runner_yaml):
                     return RunnerConfig.from_yaml(runner_yaml, *args, **kwargs)
-
-                latest_pointer = os.path.join(checkpoint_path, "latest.pointer")
-                if os.path.isfile(latest_pointer):
-                    tag = cls._read_checkpoint_pointer(latest_pointer)
-                    tagged_runner_yaml = os.path.join(checkpoint_path, tag, "runner.yaml")
-                    if os.path.isfile(tagged_runner_yaml):
-                        return RunnerConfig.from_yaml(tagged_runner_yaml, *args, **kwargs)
-
-                latest_file = os.path.join(checkpoint_path, "latest")
-                if os.path.isfile(latest_file):
-                    tag = cls._read_checkpoint_pointer(latest_file)
-                    if tag:
-                        tagged_runner_yaml = os.path.join(checkpoint_path, tag, "runner.yaml")
-                        if os.path.isfile(tagged_runner_yaml):
-                            return RunnerConfig.from_yaml(tagged_runner_yaml, *args, **kwargs)
-                elif os.path.isdir(latest_file):
-                    tagged_runner_yaml = os.path.join(latest_file, "runner.yaml")
-                    if os.path.isfile(tagged_runner_yaml):
-                        return RunnerConfig.from_yaml(tagged_runner_yaml, *args, **kwargs)
-
-            if os.path.isfile(checkpoint_path):
-                tag = cls._read_checkpoint_pointer(checkpoint_path)
-                if tag:
-                    tagged_runner_yaml = os.path.join(os.path.dirname(checkpoint_path), tag, "runner.yaml")
-                    if os.path.isfile(tagged_runner_yaml):
-                        return RunnerConfig.from_yaml(tagged_runner_yaml, *args, **kwargs)
 
         return super().read_config(checkpoint, *args, **kwargs)

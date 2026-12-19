@@ -57,10 +57,12 @@ def test_rank_rng_and_loader_resume(tmp_path: Path) -> None:
         manager.close()
 
 
-def test_loader_tracks_partial_publication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("async_mode", ["disabled", "async"])
+def test_loader_tracks_partial_publication(tmp_path: Path, async_mode: str) -> None:
     runner = _CheckpointRunner(
         tmp_path,
         config={
+            "ckpt.async_mode": async_mode,
             "ckpt.dataloader_checkpoint.enabled": True,
             "ckpt.dataloader_checkpoint.replica_id": "replica0",
             "ckpt.interval": 1,
@@ -74,42 +76,36 @@ def test_loader_tracks_partial_publication(tmp_path: Path) -> None:
     runner.train_state.global_step = 1
     with pytest.warns(RuntimeWarning, match="checkpoint failed"):
         manager.save_checkpoint(epochs=0)
+        assert manager.close(timeout=10.0)
 
     target = "ckpt-e000001-g000000000001-q000001"
     assert _pointer_target(tmp_path, "latest") == target
     assert _pointer_target(tmp_path, "ckpt-e000001") == target
     assert (tmp_path / target).is_dir()
     assert (tmp_path / "dataloader-replica-replica0" / target / ".metadata").exists()
-    assert manager.close(timeout=1.0) is True
 
 
-def test_async_loader_tracks_publication(
-    tmp_path: Path,
-) -> None:
-    runner = _CheckpointRunner(
-        tmp_path,
-        config={
-            "ckpt.async_mode": "async",
-            "ckpt.dataloader_checkpoint.enabled": True,
-            "ckpt.dataloader_checkpoint.replica_id": "replica0",
-            "ckpt.interval": 1,
-        },
-    )
-    runner.is_best = True
-    runner.dataloaders["train"] = _StaticStateDataloader()
+@pytest.mark.parametrize("async_mode", ["disabled", "async"])
+def test_loader_failure_preserves_latest(tmp_path: Path, async_mode: str) -> None:
+    config = {"ckpt.async_mode": async_mode, "ckpt.dataloader_checkpoint.replica_id": "0"}
+    runner = _CheckpointRunner(tmp_path, config=config, dataloaders=True)
     manager = TorchFTCheckpointManager(runner)
-    (tmp_path / "best.pointer").mkdir()
-
-    runner.train_state.global_step = 1
-    with pytest.warns(RuntimeWarning, match="checkpoint failed"):
-        manager.save_checkpoint(epochs=0)
-        assert manager.close(timeout=10.0) is True
-
-    target = "ckpt-e000001-g000000000001-q000001"
-    assert _pointer_target(tmp_path, "latest") == target
-    assert _pointer_target(tmp_path, "ckpt-e000001") == target
-    assert (tmp_path / target).is_dir()
-    assert (tmp_path / "dataloader-replica-replica0" / target / ".metadata").exists()
+    try:
+        manager.save_checkpoint(force=True)
+        assert manager.wait(timeout=10)
+        runner.train_state.global_step = 1
+        runner.dataloaders["train"] = _make_stateful_dataloader(11)
+        runner.config["ckpt.dataloader_checkpoint.prefix"] = "blocked"
+        (tmp_path / "blocked-0").touch()
+        with pytest.warns(RuntimeWarning, match="checkpoint failed"):
+            manager.save_checkpoint(force=True)
+            assert manager.wait(timeout=10)
+        runner.config["ckpt.dataloader_checkpoint.prefix"] = "dataloader-replica"
+        assert manager.load_checkpoint("latest")["state"]["global_step"] == 0
+        assert _stateful_dataloader_position(runner.dataloaders["train"]) == 7
+        assert len(_checkpoint_targets(tmp_path)) == 1
+    finally:
+        manager.close()
 
 
 def test_async_sidecar_waits_for_checkpoint(tmp_path: Path) -> None:
@@ -334,6 +330,21 @@ def test_dataloader_checkpoint_save_and_restore(tmp_path: Path) -> None:
     assert dataloader_root.exists()
     assert any((path / ".metadata").exists() for path in dataloader_root.iterdir())
     assert manager.close(timeout=1.0) is True
+
+
+def test_restore_external_loader(tmp_path: Path) -> None:
+    source = TorchFTCheckpointManager(_CheckpointRunner(tmp_path / "source", dataloaders=True))
+    runner = _CheckpointRunner(tmp_path / "destination")
+    runner.dataloaders["train"] = _make_stateful_dataloader(12)
+    destination = TorchFTCheckpointManager(runner)
+    try:
+        source.save_checkpoint(force=True)
+        destination.save_checkpoint(force=True)
+        destination.load_checkpoint(tmp_path / "source" / "latest.pointer")
+        assert _stateful_dataloader_position(runner.dataloaders["train"]) == 7
+    finally:
+        source.close()
+        destination.close()
 
 
 def test_restore_requested_loader_target(tmp_path: Path) -> None:

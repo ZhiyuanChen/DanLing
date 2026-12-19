@@ -26,14 +26,13 @@ import shutil
 import socket
 import threading
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import suppress
-from dataclasses import dataclass
-from threading import RLock
-from time import monotonic, sleep
+from copy import deepcopy
+from dataclasses import dataclass, fields, is_dataclass
+from threading import Condition, RLock
 from typing import Any
 from warnings import warn
 
@@ -44,7 +43,7 @@ from ..config import RunnerConfig
 _STORAGE_FAILURE_ERRNOS = {errno.EDQUOT, errno.EIO, errno.ENOSPC}
 
 
-def storage_failure_name(exc: Exception) -> str | None:
+def storage_failure_name(exc: BaseException) -> str | None:
     if isinstance(exc, PermissionError):
         return "PermissionError"
     if isinstance(exc, OSError) and exc.errno in _STORAGE_FAILURE_ERRNOS:
@@ -52,23 +51,19 @@ def storage_failure_name(exc: Exception) -> str | None:
     return None
 
 
-class _PurgeTerminate:
-    pass
-
-
 @dataclass
 class CheckpointHealth:
     """Checkpoint persistence health accumulated by one manager."""
 
     error_count: int = 0
-    first_error: Exception | None = None
-    last_error: Exception | None = None
+    first_error: BaseException | None = None
+    last_error: BaseException | None = None
     last_failed_target: str | None = None
     last_successful_target: str | None = None
     last_failed_alias: str | None = None
     last_successful_aliases: tuple[str, ...] = ()
 
-    def record_failure(self, exc: Exception, target: str | None = None, alias: str | None = None) -> None:
+    def record_failure(self, exc: BaseException, target: str | None = None, alias: str | None = None) -> None:
         self.error_count += 1
         if self.first_error is None:
             self.first_error = exc
@@ -85,6 +80,7 @@ class CheckpointManager(ABC):
     """Backend-agnostic checkpoint management contract."""
 
     _VALID_ASYNC_MODES = frozenset({"disabled", "async", "async_with_pinned_mem"})
+    _save_errors: tuple[type[BaseException], ...] = (Exception,)
 
     @property
     def is_collective(self) -> bool:
@@ -99,17 +95,16 @@ class CheckpointManager(ABC):
 
     def __init__(self, runner: Any) -> None:
         self.runner = runner
-        self._inflight: Future | None = None
-        self._pending_latest: Any | None = None
-        self._pending_reliable: deque[Any] = deque()
         self._lock = RLock()
+        self._queue_changed = Condition(self._lock)
+        self._tasks: deque[Any] = deque()
         self._closing = False
         self.checkpoint_health = CheckpointHealth()
         self._keep_latest_k = int(self.runner.config.get("ckpt.keep_latest_k", 0) or 0)
         self._retention_history: deque[str] = deque()
         if self._keep_latest_k < 0:
             raise ValueError(f"keep_latest_k must be non-negative, got {self._keep_latest_k}")
-        self._purge_queue: queue.Queue[str | _PurgeTerminate] | None = None
+        self._purge_queue: queue.Queue[str | None] | None = None
         self._purge_thread: threading.Thread | None = None
         if self._keep_latest_k > 0:
             self._purge_queue = queue.Queue()
@@ -160,137 +155,139 @@ class CheckpointManager(ABC):
         del task
         raise NotImplementedError
 
-    def _on_async_task_succeeded(self, task: Any) -> None:
+    def _on_task_succeeded(self, task: Any) -> None:
         del task
 
-    def _on_async_task_failed(self, task: Any, exc: Exception) -> None:
+    def _on_task_failed(self, task: Any, exc: BaseException) -> None:
         del task
         self.record_checkpoint_failure(exc)
-
-    def _on_async_task_start_failed(self, task: Any, exc: Exception) -> None:
-        self._on_async_task_failed(task, exc)
 
     def _on_async_task_dropped(self, task: Any) -> None:
         del task
 
-    def _release_async_task_locked(self, task: Any) -> None:
-        del task
+    @staticmethod
+    def _snapshot_payload(payload: Any) -> Any:
+        """Freeze mutable state while preserving its container types and shared objects."""
+        import torch  # pylint: disable=C0415
 
-    def _after_async_task_done_locked(self, future: Future, task: Any) -> None:
-        del future, task
+        # Seed deepcopy with detached CPU tensors so it never clones a model
+        # on the accelerator or tries to deepcopy a non-leaf tensor.
+        memo = {}
+        views = defaultdict(list)
+        seen = set()
+        pending = [payload]
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if torch.is_tensor(value):
+                if (
+                    type(value) is torch.Tensor
+                    and value.layout == torch.strided
+                    and value.numel()
+                    and not (value.is_quantized or value.is_conj() or value.is_neg())
+                ):
+                    views[value.untyped_storage(), value.dtype].append(value)
+                else:
+                    memo[id(value)] = value.detach().to("cpu", copy=True)
+            elif isinstance(value, Mapping):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif isinstance(value, (list, tuple, deque, set, frozenset)):
+                pending.extend(value)
+            elif is_dataclass(value) and not isinstance(value, type):
+                pending.extend(getattr(value, field.name) for field in fields(value))
+
+        for group in views.values():
+            if len(group) == 1:
+                value = group[0]
+                memo[id(value)] = value.detach().to("cpu", copy=True)
+            else:
+                CheckpointManager._snapshot_views(group, memo)
+        return deepcopy(payload, memo)
+
+    @staticmethod
+    def _snapshot_views(views: list[Any], memo: dict[int, Any]) -> None:
+        """Keep overlapping cursors linked without saving unused gaps in their backing buffer."""
+        views.sort(key=lambda tensor: tensor.storage_offset())
+        first = end = 0
+        for index, tensor in enumerate(views):
+            span = 1 + sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+            end = max(end, tensor.storage_offset() + span)
+            if index + 1 < len(views) and views[index + 1].storage_offset() <= end:
+                continue
+            start = views[first].storage_offset()
+            storage = tensor.detach().as_strided((end - start,), (1,), start).to("cpu", copy=True)
+            for view in views[first : index + 1]:
+                memo[id(view)] = storage.as_strided(view.shape, view.stride(), view.storage_offset() - start)
+            first = index + 1
+
+    def _prepare_async_task(self, task: Any, *, queued: bool) -> Any:
+        raise NotImplementedError
 
     def _enqueue_async_task(self, task: Any) -> None:
-        task_to_start: Any | None = None
-        dropped_task: Any | None = None
-        with self._lock:
+        # The head stays in the queue until its aliases have been published.
+        # Keep at most one waiting snapshot, so a host holds two copies of the
+        # state at most. Only a latest-only save may supersede another.
+        def can_replace_last() -> bool:
+            return (
+                len(self._tasks) > 1
+                and not self._is_async_task_reliable(task)
+                and not self._is_async_task_reliable(self._tasks[-1])
+            )
+
+        with self._queue_changed:
+            self._queue_changed.wait_for(lambda: self._closing or len(self._tasks) < 2 or can_replace_last())
             if self._closing:
                 return
-            inflight = self._inflight
-            if inflight is None or inflight.done():
-                task_to_start = task
-            elif self._is_async_task_reliable(task):
-                self._pending_reliable.append(task)
-            else:
-                dropped_task = self._pending_latest
-                self._pending_latest = task
-        if dropped_task is not None:
-            self._on_async_task_dropped(dropped_task)
-        if task_to_start is not None:
-            self._start_or_queue_async_task(task_to_start)
+            start = not self._tasks
+            task = self._prepare_async_task(task, queued=not start)
+            dropped = self._tasks.pop() if can_replace_last() else None
+            self._tasks.append(task)
+        if dropped is not None:
+            self._on_async_task_dropped(dropped)
+        if start:
+            self._start_async_task(task)
 
-    def _start_or_queue_async_task(self, task: Any) -> None:
+    def _start_async_task(self, task: Any) -> None:
         diagnostics = getattr(self.runner, "diagnostics", None)
         if diagnostics is not None:
             diagnostics.event("checkpoint.enqueue", target=getattr(task, "checkpoint_id", None))
-        dropped_task: Any | None = None
-        future: Future | None = None
-        start_error: Exception | None = None
-        with self._lock:
-            if self._closing:
-                return
-            inflight = self._inflight
-            if inflight is not None and not inflight.done():
-                if self._is_async_task_reliable(task):
-                    self._pending_reliable.appendleft(task)
-                else:
-                    dropped_task = self._pending_latest
-                    self._pending_latest = task
-            else:
-                try:
-                    future = self._start_async_task_locked(task)
-                except Exception as exc:  # pragma: no cover - delegated to backend-specific tests.
-                    start_error = exc
-                else:
-                    if future is not None:
-                        self._inflight = future
-        if dropped_task is not None:
-            self._on_async_task_dropped(dropped_task)
-        if start_error is not None:
-            self._on_async_task_start_failed(task, start_error)
+        try:
+            with self._lock:
+                future = self._start_async_task_locked(task)
+        except self._save_errors as exc:
+            self._on_task_failed(task, exc)
+            self._finish_async_task()
             self.raise_checkpoint_error_if_requested()
             return
         if future is None:
+            self._finish_async_task()
             return
 
-        def _on_done(completed: Future[Any], checkpoint_task: Any = task) -> None:
-            self._on_async_task_done(completed, checkpoint_task)
+        def _on_done(completed: Future) -> None:
+            try:
+                completed.result()
+                self._on_task_succeeded(task)
+            except self._save_errors as exc:
+                self._on_task_failed(task, exc)
+            finally:
+                self._finish_async_task()
 
         future.add_done_callback(_on_done)
 
-    def _on_async_task_done(self, future: Future, task: Any) -> None:
-        try:
-            future.result()
-        except Exception as exc:  # pragma: no cover - backend-specific behavior is tested in subclasses.
-            self._on_async_task_failed(task, exc)
-        else:
-            self._on_async_task_succeeded(task)
-
-        next_task: Any | None = None
-        with self._lock:
-            if self._inflight is future:
-                self._inflight = None
-            self._release_async_task_locked(task)
-            self._after_async_task_done_locked(future, task)
-            if self._pending_reliable:
-                next_task = self._pending_reliable.popleft()
-            elif self._pending_latest is not None:
-                next_task = self._pending_latest
-                self._pending_latest = None
+    def _finish_async_task(self) -> None:
+        with self._queue_changed:
+            self._tasks.popleft()
+            next_task = self._tasks[0] if self._tasks else None
+            self._queue_changed.notify_all()
         if next_task is not None:
-            self._start_or_queue_async_task(next_task)
+            self._start_async_task(next_task)
 
-    def _wait_for_async_tasks(self, timeout: float | None = None) -> bool:
-        if self.checkpoint_async_mode() == "disabled":
-            self.raise_checkpoint_error_if_requested()
-            return True
-
-        deadline = None if timeout is None else monotonic() + max(float(timeout), 0.0)
-        while True:
-            with self._lock:
-                inflight = self._inflight
-                pending_latest = self._pending_latest
-                pending_reliable = bool(self._pending_reliable)
-
-            if inflight is None and pending_latest is None and not pending_reliable:
-                self.raise_checkpoint_error_if_requested()
-                return True
-
-            remaining = None if deadline is None else deadline - monotonic()
-            if remaining is not None and remaining <= 0:
-                return False
-
-            if inflight is not None:
-                try:
-                    inflight.result(timeout=remaining)
-                except FutureTimeoutError:
-                    return False
-                except Exception:
-                    continue
-                continue
-
-            sleep(min(max(remaining, 0.0), 0.01) if remaining is not None else 0.01)
-
-    def record_checkpoint_failure(self, exc: Exception, *, target: str | None = None, alias: str | None = None) -> None:
+    def record_checkpoint_failure(
+        self, exc: BaseException, *, target: str | None = None, alias: str | None = None
+    ) -> None:
         """Record a checkpoint persistence failure for health reporting.
 
         Backend runners that delegate storage to another engine should use this
@@ -368,7 +365,7 @@ class CheckpointManager(ABC):
 
     def _emit_checkpoint_failure(
         self,
-        exc: Exception,
+        exc: BaseException,
         *,
         target: str | None = None,
         alias: str | None = None,
@@ -446,10 +443,7 @@ class CheckpointManager(ABC):
         purge_queue = self._purge_queue
         if purge_queue is None:
             return
-        while True:
-            path = purge_queue.get()
-            if isinstance(path, _PurgeTerminate):
-                return
+        for path in iter(purge_queue.get, None):
             self.purge_path(path)
 
     def _close_purge_worker(self) -> None:
@@ -458,12 +452,15 @@ class CheckpointManager(ABC):
         self._purge_thread = None
         self._purge_queue = None
         if purge_thread is not None and purge_queue is not None:
-            purge_queue.put(_PurgeTerminate())
+            purge_queue.put(None)
             purge_thread.join()
 
     def wait(self, timeout: float | None = None) -> bool:
         """Wait until pending checkpoint work is drained."""
-
+        with self._queue_changed:
+            if not self._queue_changed.wait_for(lambda: not self._tasks, timeout):
+                return False
+        self.raise_checkpoint_error_if_requested()
         return True
 
     def maybe_wait_for_staging(self, timeout: float | None = None) -> bool:
@@ -566,35 +563,23 @@ class CheckpointManager(ABC):
         if not self.runner.config.get("ckpt.enabled", True):
             return False
 
-        if force:
+        if force or last_step:
             return True
 
-        if last_step:
-            return True
-
-        # Mid-epoch validation can publish best independently. It must not
-        # interpret the current epoch as an already completed history boundary.
+        # Mid-epoch validation may publish best independently of history.
         if not self.runner.is_step_mode and getattr(self.runner, "_checkpoint_from_evaluation", False):
             return False
+        return self._history_index(epochs) is not None
 
+    def _history_index(self, epochs: int) -> int | None:
         interval = self.runner.checkpoint_interval
-        if self.runner.is_step_mode:
-            progress_index = self.runner.train_state.global_step
-        else:
-            progress_index = epochs + 1
-
-        if interval <= 0:
-            return False
-
-        return progress_index > 0 and progress_index % interval == 0
+        progress = self.runner.train_state.global_step if self.runner.is_step_mode else epochs + 1
+        return progress if interval > 0 and progress > 0 and progress % interval == 0 else None
 
     @staticmethod
     def _to_model_only_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-        model_only: dict[str, Any] = {}
-        for key in ("model", "model_parts", "module", "parallel", "fsdp"):
-            if key in payload:
-                model_only[key] = payload[key]
-        return model_only or dict(payload)
+        keys = ("model", "model_parts", "module", "parallel", "fsdp")
+        return {key: payload[key] for key in keys if key in payload} or dict(payload)
 
     @staticmethod
     def _resolve_export_dtype(dtype_name: str):
@@ -633,8 +618,6 @@ class CheckpointManager(ABC):
         if isinstance(payload, Mapping):
             return {key: self._cast_payload_tensors_dtype(value, dtype) for key, value in payload.items()}
 
-        if isinstance(payload, list):
-            return [self._cast_payload_tensors_dtype(value, dtype) for value in payload]
         if isinstance(payload, tuple):
             return tuple(self._cast_payload_tensors_dtype(value, dtype) for value in payload)
         if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
@@ -668,18 +651,10 @@ class CheckpointManager(ABC):
         is_step_mode = self.runner.is_step_mode
         if not is_step_mode and getattr(self.runner, "_checkpoint_from_evaluation", False):
             return None
-        checkpoint_interval = self.runner.checkpoint_interval
-        if is_step_mode:
-            history_index = self.runner.train_state.global_step
-            should_save_history = (
-                checkpoint_interval > 0 and history_index > 0 and history_index % checkpoint_interval == 0
-            )
-        else:
-            history_index = epochs
-            should_save_history = checkpoint_interval > 0 and (history_index + 1) % checkpoint_interval == 0
-        if not should_save_history:
+        history_index = self._history_index(epochs)
+        if history_index is None:
             return None
 
         if is_step_mode:
             return f"ckpt-s{history_index:012d}{suffix}"
-        return f"ckpt-e{history_index + 1:06d}{suffix}"
+        return f"ckpt-e{history_index:06d}{suffix}"
