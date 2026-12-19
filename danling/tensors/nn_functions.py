@@ -3099,7 +3099,7 @@ def one_hot(input, num_classes: int = -1):
         padding_value=input.padding_value,
         mask_value=input.mask_value,
         pin_memory=input._pin_memory,
-        outer_size=(*input.shape, num_classes),
+        outer_size=input._logical_shape_from_components(suffix=(num_classes,)),
         packed_sizes=input._packed_sizes,
         element_shapes=element_shapes,
         ragged_offsets=input._persistent_ragged_offsets(),
