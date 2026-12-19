@@ -597,6 +597,7 @@ def _diff_write_out(out: Tensor, result: NestedTensor, n: int) -> Tensor:
     if (not n and out.dtype != result.dtype) or (n and not torch.can_cast(result.dtype, out.dtype)):
         raise RuntimeError(f"diff result type {result.dtype} can't be cast to output type {out.dtype}")
     if isinstance(out, NestedTensor):
+        out._check_subset_write()
         if not out._has_same_layout(result):
             if out._packed_values.numel():
                 warnings.warn(

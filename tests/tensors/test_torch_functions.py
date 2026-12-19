@@ -402,6 +402,14 @@ class TestDiff:
                 assert out.stride() == strides
                 torch.testing.assert_close(alias, expected.tensor)
 
+    def test_rejected_out_preserves_selection(self):
+        parts = [torch.arange(m * n).reshape(m, n) for m, n in ((2, 3), (4, 5))]
+        out = NT(parts, ragged_dims=(0, 1)).select(1, 0)
+        with pytest.raises(RuntimeError, match="gathered ragged selection"):
+            torch.diff(out.clone(), out=out)
+        assert out.shape == (2, 5)
+        torch.testing.assert_close(out.unbind(), [part[0] for part in parts])
+
     @pytest.mark.parametrize(
         "order,dtype,accepted", [(1, torch.float32, True), (1, torch.int64, False), (0, torch.float32, False)]
     )

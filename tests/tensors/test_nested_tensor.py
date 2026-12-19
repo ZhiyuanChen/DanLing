@@ -4455,6 +4455,18 @@ class TestIndexing:
 
 class TestMutationCoherence:
 
+    def test_clip_gathered_gradients(self, device):
+        parts = [torch.ones(m, n, device=device, requires_grad=True) for m, n in ((2, 3), (4, 5))]
+        selected = NT(parts).select(1, 0)
+        loss = selected.square().sum()
+        param = selected.detach().clone().requires_grad_()
+        param.grad = selected
+        with pytest.raises(RuntimeError, match="in place"):
+            torch.nn.utils.clip_grad_value_([param], 0.5, foreach=True)
+        gradients = torch.autograd.grad(loss, parts)
+        for grad in gradients:
+            torch.testing.assert_close(grad[0], torch.full_like(grad[0], 2))
+
     @pytest.mark.parametrize("inference", [False, True])
     def test_layout_mutation(self, device, inference):
         values = torch.arange(5.0, device=device)

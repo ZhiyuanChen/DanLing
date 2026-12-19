@@ -2891,10 +2891,14 @@ class NestedTensor(torch.Tensor):
         if kwargs is None:
             kwargs = {}
 
-        if args and isinstance(args[0], NestedTensor) and args[0]._gathered_subset:
-            alias = func._schema.arguments[0].alias_info
-            if alias is not None and alias.is_write:
-                args[0]._check_subset_write()
+        if isinstance(func, torch._ops.OpOverload) and func._schema.is_mutable:
+            for i, arg in enumerate(func._schema.arguments):
+                if arg.alias_info is None or not arg.alias_info.is_write:
+                    continue
+                target = args[i] if i < len(args) else kwargs.get(arg.name)
+                for tensor in target if isinstance(target, (tuple, list)) else (target,):
+                    if isinstance(tensor, NestedTensor):
+                        tensor._check_subset_write()
         rebase_result = _native_rebase_dispatch(func, args, kwargs)
         if rebase_result is not NotImplemented:
             return rebase_result
