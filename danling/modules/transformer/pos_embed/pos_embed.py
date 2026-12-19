@@ -53,11 +53,9 @@ def relative_position_bucket(
     context_position = torch.arange(seq_len_max, dtype=torch.long)[:, None]
     memory_position = torch.arange(seq_len_max, dtype=torch.long)[None, :]
     relative_position = memory_position - context_position
-    ret = torch.tensor(0)
     negatives = -relative_position
     if bidirectional:
         num_buckets //= 2
-        ret = (negatives < 0).long() * num_buckets  # mtf.to_int32(mtf.less(negatives, 0)) * num_buckets
         negatives = torch.abs(negatives)
     else:
         negatives = torch.max(negatives, torch.zeros_like(negatives))
@@ -72,8 +70,10 @@ def relative_position_bucket(
     val_if_large = max_exact + (val_if_large * (num_buckets - max_exact)).long()
     val_if_large = torch.min(val_if_large, torch.full_like(val_if_large, num_buckets - 1))
 
-    ret += torch.where(is_small, negatives, val_if_large)
-    return nn.Parameter(ret, requires_grad=False)
+    buckets = torch.where(is_small, negatives, val_if_large)
+    if bidirectional:
+        buckets += (relative_position > 0).long() * num_buckets
+    return nn.Parameter(buckets, requires_grad=False)
 
 
 class UnitedPositionEmbedding(nn.Module):
@@ -171,6 +171,8 @@ class UnitedPositionEmbedding(nn.Module):
                 pos_embed[torch.arange(B), :, cls_token_index, :] = cls_2_others.expand(B, -1).unsqueeze(-1)
                 pos_embed[torch.arange(B), :, :, cls_token_index] = others_2_cls.expand(B, -1).unsqueeze(-1)
             else:
+                # The row update below overwrites the source of the column bias.
+                others_2_cls = others_2_cls.clone()
                 pos_embed[:, 0, :] = cls_2_others.unsqueeze(-1)
                 pos_embed[:, :, 0] = others_2_cls.unsqueeze(-1)
             N -= 1
@@ -184,6 +186,7 @@ class UnitedPositionEmbedding(nn.Module):
                     rel_pos_embed_bucket[torch.arange(B), :, cls_token_index] = self.rel_pos_embed_buckets
                     rel_pos_embed = self.rel_pos_embed(rel_pos_embed_bucket).permute(0, 3, 1, 2)
                 else:
+                    rel_pos_embed_bucket = rel_pos_embed_bucket.clone()
                     rel_pos_embed_bucket[0, :] = self.rel_pos_embed_buckets // 2
                     rel_pos_embed_bucket[:, 0] = self.rel_pos_embed_buckets
                     rel_pos_embed = self.rel_pos_embed(rel_pos_embed_bucket).permute(2, 0, 1)
@@ -191,7 +194,5 @@ class UnitedPositionEmbedding(nn.Module):
                 rel_pos_embed = self.rel_pos_embed(rel_pos_embed_bucket).permute(2, 0, 1)
             pos_embed += rel_pos_embed
 
-        pos_embed = (
-            pos_embed.view(-1, *pos_embed.shape[2:]) if cls_token_index is not None else pos_embed.repeat(B, 1, 1)
-        )
+        pos_embed = pos_embed.flatten(0, 1) if pos_embed.ndim == 4 else pos_embed.repeat(B, 1, 1)
         return self.dropout(pos_embed)

@@ -23,6 +23,10 @@ from danling.modules.transformer.pos_embed.pos_embed import UnitedPositionEmbedd
 
 
 class TestRelativePositionBucket:
+    def test_causal(self):
+        bucket = relative_position_bucket(3, bidirectional=False)
+        torch.testing.assert_close(bucket, torch.tensor([[0, 0, 0], [1, 0, 0], [2, 1, 0]]))
+
     def test_shape(self):
         bucket = relative_position_bucket(seq_len_max=6, num_buckets=8, max_distance=16)
 
@@ -31,6 +35,28 @@ class TestRelativePositionBucket:
 
 
 class TestUnitedPositionEmbedding:
+    def test_cls_positions(self):
+        embedding = UnitedPositionEmbedding(4, 2, 4, rel_pos_embed=True)
+        inputs = torch.randn(2, 4, 4)
+        indices = torch.tensor([1, 2])
+        expected = embedding(inputs, indices)
+        default = embedding(inputs)
+        torch.testing.assert_close(embedding(inputs, indices), expected)
+        torch.testing.assert_close(default, embedding(inputs, torch.zeros_like(indices)))
+
+    def test_no_cls(self):
+        embedding = UnitedPositionEmbedding(4, 2, 4, has_cls_token=False)
+        inputs = torch.randn(2, 4, 4)
+        torch.testing.assert_close(embedding(inputs, torch.tensor([1, 2])), embedding(inputs))
+
+    def test_repeated_forward(self):
+        embedding = UnitedPositionEmbedding(4, 2, 4, rel_pos_embed=True)
+        inputs = torch.randn(2, 4, 4)
+        parameters = tuple(p for p in embedding.parameters() if p.requires_grad)
+        expected = torch.autograd.grad(2 * embedding(inputs).sum(), parameters)
+        actual = torch.autograd.grad((embedding(inputs) + embedding(inputs)).sum(), parameters)
+        torch.testing.assert_close(actual, expected)
+
     def test_forward(self):
         embedding = UnitedPositionEmbedding(
             embed_dim=8,
