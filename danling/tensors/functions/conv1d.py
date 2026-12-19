@@ -276,7 +276,8 @@ def _packed_pointwise_conv1d(
             element_shapes = tuple((out_channels, length) for length in packed_sizes)
         max_length = (input._max_physical_dims()[1] - 1) // stride + 1
         if len(input) == 1:
-            total = max_length
+            # The logical capacity may exceed the sole sample's packed length.
+            total = (values.shape[0] - 1) // stride + 1
         else:
             total = sum(packed_sizes) if packed_sizes is not None else _layout_scalar(offsets[-1])
         torch._check(total >= len(input))

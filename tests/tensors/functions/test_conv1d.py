@@ -313,6 +313,30 @@ class TestConvolution:
     def test_pointwise(self, device, tolerances):
         _compare_conv1d(device, kernel_size=1, padding=0, tolerances=tolerances)
 
+    @pytest.mark.parametrize("backend", [None, "aot_eager"])
+    def test_strided_pointwise_capacity(self, device, backend):
+        values = torch.randn(5, 2, device=device, dtype=torch.double, requires_grad=True)
+        weight = torch.randn(3, 2, 1, device=device, dtype=torch.double, requires_grad=True)
+        source = NT.from_packed(
+            values,
+            torch.tensor([0, 5]),
+            torch.tensor([[2, 5]]),
+            ragged_dims=(1,),
+            permutation=(1, 0),
+            outer_size=(1, 2, 9),
+        )
+        convolve = F.conv1d
+        if backend is not None:
+            convolve = torch.compile(convolve, backend=backend, dynamic=True, fullgraph=True)
+        actual = convolve(source, weight, stride=2)
+        expected = F.conv1d(values.T, weight, stride=2)
+        assert actual.shape == (1, 3, 5)
+        torch.testing.assert_close(actual.unbind(), (expected,))
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.values().square().sum(), (values, weight)),
+            torch.autograd.grad(expected.square().sum(), (values, weight)),
+        )
+
     @pytest.mark.parametrize("stride", [1, 2, 4])
     def test_spatial(self, device, tolerances, stride):
         _compare_conv1d(device, kernel_size=3, padding=1, stride=stride, tolerances=tolerances)
