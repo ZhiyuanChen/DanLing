@@ -238,7 +238,7 @@ class DeepSpeedRunner(TorchRunner):
         **Side effects:** accumulates gradients inside the DeepSpeed engine
         after DanLing's loss-scaling/normalization policy is applied.
         """
-        self.model.backward(self._scaled_loss_for_backward(loss))
+        self.model.backward(loss)
 
     def optimizer_step(self) -> bool:
         """
@@ -250,6 +250,10 @@ class DeepSpeedRunner(TorchRunner):
         self.checkpoint_manager.maybe_wait_for_staging()
         self.validate_ema_update_contract()
         grad_scale = self._gradient_scale_for_step()
+        if self._accumulation_is_empty():
+            self.model.zero_grad()
+            self._reset_accumulation_normalization()
+            return False
         if grad_scale is not None:
             self._scale_optimizer_gradients(grad_scale)
         self.model.step()

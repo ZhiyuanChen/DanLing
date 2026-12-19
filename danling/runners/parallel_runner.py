@@ -135,7 +135,6 @@ class ParallelRunner(TorchRunner):
     pipeline_schedule: Any | None = None
     pipeline_has_first_stage: bool = True
     pipeline_has_last_stage: bool = True
-    _pipeline_normalizer_ratio: float = 1.0
 
     tensor_group = None
     pipeline_group = None
@@ -1048,71 +1047,78 @@ class ParallelRunner(TorchRunner):
         return microbatches
 
     def _pipeline_loss(self, pred: Any, target: Any) -> torch.Tensor:
-        if self.criterion is None:
-            raise ValueError("cannot compute pipeline loss: criterion is not initialized")
-
-        loss = self._compute_loss(pred, target)
-        if loss is None:
+        terms = self.compute_loss(pred, target)
+        if terms is None:
             raise ValueError("cannot compute pipeline loss: criterion did not produce a loss")
-        if loss.ndim > 0:
-            loss = loss.mean()
+        if self._pipeline_loss_weighting is None:
+            return terms.value()
 
-        normalizer = None
-        if isinstance(target, Mapping):
-            normalizer = self._mapping_loss_normalizer(target)
-        if normalizer is None:
-            normalizer = self._tensor_loss_normalizer(target)
-        divisor = float(normalizer) if normalizer is not None else 1.0
-        reduction = self._get_loss_reduction({"target": target})
-        explicit = getattr(self, "_pipeline_batch_normalizer", None)
-        if explicit is not None:
-            if getattr(self.criterion, "reduction", None) == "sum":
-                reduction = "normalized_sum"
-            else:
-                divisor *= self._pipeline_normalizer_ratio
-        self._pipeline_loss_reduction = reduction
-        if self._pipeline_loss_weighting is not None:
-            if divisor == 0 or explicit == 0:
-                if not isinstance(pred, torch.Tensor):
-                    raise TypeError("zero-normalizer pipeline losses require a tensor prediction")
-                # Discard an undefined criterion VJP while retaining the native
-                # pipeline's zero activation-gradient edge and its metadata.
-                loss = pred.real.nan_to_num().sum() * 0
-            numerator = loss * divisor if reduction == "mean" else loss
-            if self._pipeline_loss_weighting == "train":
-                return self.grad_scaler.scale(numerator) if self.grad_scaler is not None else numerator
-            return numerator
-        return loss
-
-    def _prepare_pipeline_loss_normalization(self, data: Any, target: Any) -> None:
-        self._pipeline_batch_normalizer = self._explicit_loss_normalizer(data)
-        self._pipeline_target_normalizer = (
-            self._mapping_loss_normalizer(target)
-            if isinstance(target, Mapping)
-            else self._tensor_loss_normalizer(target)
-        )
-        self._pipeline_loss_reduction = self._get_loss_reduction(data)
-        self._pipeline_normalizer_ratio = 1.0
-        if self._pipeline_batch_normalizer is not None and getattr(self.criterion, "reduction", None) != "sum":
+        # Schedules can invoke this callback for metadata inference too. Defer
+        # reading scalar tensors until the real microbatch count is known.
+        denominator, active = terms.denominator, terms.active
+        if isinstance(denominator, torch.Tensor):
+            denominator = denominator.detach()
+        numerator = terms.numerator
+        if isinstance(active, torch.Tensor):
+            active = active.detach()
+            numerator = torch.where(active, numerator, 0.0)
+        self._pipeline_weights.append((denominator, active))
+        weight = self._pipeline_batch_normalizer
+        if weight == 0 or active is False:
+            if not isinstance(pred, torch.Tensor):
+                raise TypeError("zero-normalizer pipeline losses require a tensor prediction")
+            numerator = pred.real.nan_to_num().sum() * 0
+        elif weight is not None and denominator is not None:
             natural = self._pipeline_target_normalizer
             if natural is not None:
-                self._pipeline_normalizer_ratio = self._pipeline_batch_normalizer / natural if natural > 0 else 0.0
+                numerator = numerator * (weight / (natural or 1.0))
+            else:
+                # A plain custom mean represents one microbatch. A custom
+                # normalizer can specify how much each such mean contributes.
+                if isinstance(denominator, torch.Tensor) or denominator != 1:
+                    raise ValueError("weighting a dynamic pipeline mean requires a known full-batch denominator")
+                chunk = self._get_loss_normalizer({"target": target})
+                if chunk is None:
+                    numerator = numerator * (weight / self._resolve_pipeline_microbatches())
+                else:
+                    numerator = numerator * (chunk * weight / (self._pipeline_custom_normalizer or 1.0))
+        if self._pipeline_loss_weighting == "train" and self.grad_scaler is not None:
+            return self.grad_scaler.scale(numerator)
+        return numerator
+
+    def _prepare_pipeline_loss_normalization(self, data: Any, target: Any) -> None:
+        self._pipeline_weights: list[tuple[torch.Tensor | float | None, torch.Tensor | bool]] = []
+        self._pipeline_loss_reduction = "mean"
+        if not self.pipeline_has_last_stage:
+            return
+        self._pipeline_batch_normalizer = self._get_loss_normalizer(data)
+        if self._pipeline_batch_normalizer is not None:
+            self._pipeline_target_normalizer = self._tensor_loss_normalizer(target)
+            if self._pipeline_target_normalizer is None:
+                self._pipeline_custom_normalizer = self._get_loss_normalizer({"target": target})
 
     def _finish_pipeline_loss_normalization(self, losses: list[torch.Tensor]) -> None:
-        # Native schedules may call loss_fn during metadata inference. Account
-        # once for the real batch, outside the callback, so dry runs stay pure.
         if not self.pipeline_has_last_stage or not losses:
             return
+        # Ignore leading metadata probes. Each real loss contributes the
+        # denominator produced alongside its own differentiable numerator.
+        chunks = self._pipeline_weights[-len(losses) :]
+        self._pipeline_weights.clear()
         normalizer = self._pipeline_batch_normalizer
-        if normalizer is None:
-            normalizer = self._pipeline_target_normalizer
-        self._pipeline_loss_divisor_local = float(normalizer) if normalizer is not None else float(len(losses))
+        enabled = [denominator for denominator, flag in chunks if bool(flag)]
+        active = (bool(enabled) or not chunks) and normalizer != 0
+        if normalizer is None and chunks:
+            summed = chunks[0][0] is None
+            if any((denominator is None) != summed for denominator, _ in chunks):
+                raise ValueError("pipeline loss reduction changed between microbatches")
+            if not summed:
+                normalizer = sum(float(denominator) for denominator in enabled if denominator is not None)
+        if normalizer is not None and not active:
+            normalizer = 0.0
+        self._pipeline_loss_reduction = "sum" if normalizer is None else "mean"
+        self._pipeline_loss_divisor_local = float(active) if normalizer is None else normalizer
         if self._pipeline_loss_weighting == "train":
-            self._pending_loss_normalizer = normalizer
-            self._pending_loss_reduction = self._pipeline_loss_reduction
-            self._loss_scale_for_backward()
-            if normalizer is None:
-                self._accumulation_divisor_local += len(losses) - 1
+            self._record_loss_weight(normalizer, active=active)
 
     def _loss_for_reporting(self, loss: torch.Tensor | None, normalizer: float | None, data: Any):
         if self.pipeline_schedule is not None:
@@ -1122,6 +1128,18 @@ class ParallelRunner(TorchRunner):
             self.meters.loss.update(0.0, n=0)
             return loss
         return super()._loss_for_reporting(loss, normalizer, data)
+
+    def _loss_totals(self, loss: torch.Tensor, loss_n: float | None) -> tuple[torch.Tensor, float]:
+        # A last-stage loader may yield only step placeholders. Use the
+        # denominator of the actual supervised batch received by the stage.
+        if (
+            self.pipeline_schedule is not None
+            and self.pipeline_has_last_stage
+            and loss_n != 0
+            and hasattr(self, "_pipeline_loss_reduction")
+        ):
+            loss_n = self._pipeline_loss_divisor_local
+        return super()._loss_totals(loss, loss_n)
 
     def _sum_loss_for_reporting(self, loss: torch.Tensor) -> torch.Tensor:
         self.all_reduce(loss, domain="loss", op=dist.ReduceOp.SUM)
@@ -1161,7 +1179,7 @@ class ParallelRunner(TorchRunner):
         schedule_name = str(self.config.parallel.get("pipeline_schedule", "1F1B")).strip() or "1F1B"
         n_microbatches = self._resolve_pipeline_microbatches()
         schedule_class = get_schedule_class(schedule_name)
-        loss_fn = self._pipeline_loss if self.criterion is not None else None
+        loss_fn = self._pipeline_loss if self.has_objective else None
         stage_models = [stage_model] if isinstance(stage_model, nn.Module) else list(stage_model)
         num_stages = self._pipeline_num_stages()
         stage_indices = self.pipeline_stage_indices(num_stages)
@@ -1284,16 +1302,11 @@ class ParallelRunner(TorchRunner):
         if self.pipeline_schedule is None:
             if loss is None:
                 return None
-            loss_value = _local_reduction_tensor(loss.detach()).to(dtype=torch.float64)
-            if loss_value.ndim > 0:
-                loss_value = loss_value.mean()
-            normalizer = float(loss_n) if loss_n is not None else 1.0
-            if summed:
-                normalizer = 1.0
+            total, normalizer = self._loss_totals(loss, loss_n)
             payload_device = self.all_reduce_device()
             payload = torch.stack(
                 (
-                    loss_value.to(device=payload_device) * normalizer,
+                    total.to(device=payload_device),
                     torch.tensor(normalizer, dtype=torch.float64, device=payload_device),
                 )
             )
@@ -1307,13 +1320,8 @@ class ParallelRunner(TorchRunner):
         is_reporter = self.pipeline_has_last_stage and self.tensor_rank == 0
         if is_reporter:
             if loss is not None:
-                normalizer = float(loss_n) if loss_n is not None else 1.0
-                if summed:
-                    normalizer = 1.0
-                loss_value = _local_reduction_tensor(loss.detach()).to(dtype=torch.float64)
-                if loss_value.ndim > 0:
-                    loss_value = loss_value.mean()
-                payload[0] = loss_value * normalizer
+                total, normalizer = self._loss_totals(loss, loss_n)
+                payload[0] = total
                 payload[1] = normalizer
                 payload[2] = 1.0
             self.all_reduce(payload, domain="loss")
@@ -1391,8 +1399,6 @@ class ParallelRunner(TorchRunner):
             return loss
         if self._pipeline_loss_divisor_local > 0:
             loss = loss / self._pipeline_loss_divisor_local
-        else:
-            loss = loss * 0
         return loss
 
     def _sync_pipeline_accumulation_divisor(self, *, accumulate: bool = True) -> None:
@@ -1403,7 +1409,7 @@ class ParallelRunner(TorchRunner):
 
         value = self._pipeline_loss_divisor_local if self.pipeline_has_last_stage else 0.0
         device = self.all_reduce_device()
-        modes = (None, "uniform", "weighted", "sum", "normalized_sum")
+        modes = (None, "weighted", "sum")
         source_mode = self._accumulation_mode if accumulate else self._pipeline_loss_reduction
         if source_mode == "mean":
             source_mode = "weighted"
@@ -1415,12 +1421,10 @@ class ParallelRunner(TorchRunner):
         dist.broadcast(payload, src=source_rank, group=self.pipeline_group)
         if not self.pipeline_has_last_stage:
             mode_name = modes[int(payload[1].item())]
-            self._pipeline_loss_reduction = (
-                "mean" if mode_name is None or mode_name in {"weighted", "uniform"} else mode_name
-            )
-            if accumulate:
-                self._accumulation_divisor_local += float(payload[0].item())
-                self._accumulation_mode = mode_name
+            self._pipeline_loss_reduction = "sum" if mode_name == "sum" else "mean"
+            if accumulate and mode_name is not None:
+                weight = float(payload[0].item())
+                self._record_loss_weight(None if mode_name == "sum" else weight, active=weight > 0)
 
     @contextmanager
     def train_context(self):

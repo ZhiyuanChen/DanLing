@@ -37,7 +37,7 @@ from torch import nn, optim
 import danling.runners.torch_runner as torch_runner_module
 from danling.metrics import GlobalMetrics, MultiTaskMetrics, StreamMetrics
 from danling.metrics.functional import mse
-from danling.runners import RunnerConfig, TorchRunner
+from danling.runners import Loss, RunnerConfig, TorchRunner
 from danling.tensors import NestedTensor
 from tests.runners.distributed import (
     configure_distributed_env,
@@ -215,6 +215,44 @@ class DcpConfigTorchRunner(TorchRunner):
         self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
 
 
+def _validation_tail_worker(rank: int, world_size: int) -> None:
+    configure_distributed_env(rank, world_size)
+    runner = DistributedTinyTorchRunner(
+        {
+            "logging.enabled": False,
+            "dist.backend": "gloo",
+            "dataloader": {"batch_size": 2, "single": {"batch_size": 1}},
+        }
+    )
+    try:
+        with torch.no_grad():
+            for parameter in runner.model.parameters():
+                parameter.zero_()
+        for split, values in (("single", [9, 0, 3]), ("mixed", [9, 0, 3]), ("tail", [9, 0, 3, 0, 8]), ("short", [4])):
+            target = torch.tensor(values, dtype=torch.float32)[:, None].expand(-1, 2)
+            runner.datasets[split] = torch.utils.data.TensorDataset(torch.ones(len(values), 4), target)
+        runner.build_dataloaders()
+        runner.criterion = nn.L1Loss()
+        for split in runner.datasets:
+            assert runner.evaluate_epoch(split)["loss"] == pytest.approx(4.0)
+        runner.evaluate_metrics = GlobalMetrics(mse(), distributed=True)
+        assert runner.evaluate_epoch("single")["mse"] == pytest.approx(30.0)
+        loader = runner.dataloaders["single"]
+        next(iter(loader))
+        loader.load_state_dict(loader.state_dict())
+        remaining = runner.evaluate_epoch("single")
+        assert remaining["loss"] == pytest.approx(3.0)
+        assert remaining["mse"] == pytest.approx(9.0)
+        # Deliver the last batch first, as an out-of-order worker can.
+        runner.dataloaders["single"] = list(reversed(list(loader)))
+        assert runner.evaluate_epoch("single")["loss"] == pytest.approx(4.0)
+        assert runner.evaluate_steps("tail", 1)["loss"] == pytest.approx(3.0)
+        runner.criterion = nn.L1Loss(reduction="sum")
+        assert runner.evaluate_steps("tail", 2)["loss"] == pytest.approx(40.0)
+    finally:
+        runner.close()
+
+
 def _ddp_compile_wrap_worker(rank: int, world_size: int) -> None:
     configure_distributed_env(rank, world_size)
     runner = DistributedTinyTorchRunner(
@@ -353,6 +391,47 @@ def _torch_runner_preinitialized_pg_worker(rank: int, world_size: int) -> None:
     configure_distributed_env(rank, world_size)
     with process_group("gloo", rank, world_size), pytest.raises(RuntimeError, match="already initialized"):
         DistributedTinyTorchRunner({"logging.enabled": False, "dist.backend": "gloo", "ckpt": {"backend": "file"}})
+
+
+def _inactive_rank_worker(rank, world_size):
+    class Branches(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.active = nn.Parameter(torch.ones(()))
+            self.unused = nn.Parameter(torch.ones(()))
+
+        def forward(self, branch):
+            return (self.active if branch == 0 else self.unused).expand(2)
+
+    class Runner(TorchRunner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = Branches()
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1, weight_decay=0.5)
+
+        def compute_loss(self, pred, target):
+            if not target:
+                return Loss(pred.new_zeros(()), active=False)
+            return Loss(pred.square().sum(), pred.numel())
+
+    configure_distributed_env(rank, world_size)
+    runner = Runner(
+        {
+            "device": "cpu",
+            "dist.backend": "gloo",
+            "ddp.find_unused_parameters": True,
+            "logging.enabled": False,
+            "accum_steps": 2,
+        }
+    )
+    try:
+        runner.train_step((0, rank != 0))
+        runner.train_step((1, False))
+        active, unused = runner.unwrap(runner.model).parameters()
+        assert active.item() == pytest.approx(0.75)
+        assert unused.item() == 1.0
+    finally:
+        runner.close()
 
 
 def _torch_runner_empty_token_rank_worker(rank: int, world_size: int, reduction: str) -> None:
@@ -1275,6 +1354,11 @@ class TestTorchRunnerProfiling:
 
 
 class TestTorchRunnerDistributedRuntime:
+
+    def test_validation_tail(self):
+        require_gloo()
+        run_distributed(_validation_tail_worker)
+
     @pytest.mark.parametrize("device", ["cpu", torch.device("cpu")])
     def test_explicit_cpu_device(self, tmp_path: Path, device) -> None:
         runner = TinyTorchRunner(
@@ -1342,6 +1426,10 @@ class TestTorchRunnerDistributedRuntime:
         require_gloo()
         run_distributed(_torch_runner_nonfinite_skip_sync_worker, world_size=2)
 
+    def test_inactive_rank(self):
+        require_gloo()
+        run_distributed(_inactive_rank_worker)
+
     def test_nonfinite_accumulation_sync(self) -> None:
         require_gloo()
         run_distributed(_torch_runner_nonfinite_loss_accumulation_worker, world_size=2)
@@ -1353,6 +1441,203 @@ class TestTorchRunnerDistributedRuntime:
 
 
 class TestTorchRunnerOptimization:
+
+    @pytest.mark.parametrize("reduction", ["sum", "mean"])
+    @pytest.mark.parametrize("direct", [False, True])
+    def test_smoothed_zero_weight(self, runner_factory, reduction, direct):
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=TinyTorchRunner)
+        runner.criterion = nn.CrossEntropyLoss(
+            weight=torch.tensor([0.0, 1.0]), label_smoothing=0.2, reduction=reduction
+        )
+        inputs, target = torch.eye(4)[:3], torch.tensor([0, 1, 1])
+        loss = runner.criterion(runner.model(inputs), target)
+        gradient = torch.autograd.grad(loss, runner.model.weight)[0]
+        expected = runner.model.weight.detach() - 0.1 * gradient
+        batches = [(inputs[:1], target[:1]), (inputs[1:], target[1:])]
+        if direct:
+            for batch in batches:
+                runner.train_step(batch)
+        else:
+            runner.dataloaders["train"] = batches
+            assert runner.train_epoch()["loss"] == pytest.approx(loss.item())
+        torch.testing.assert_close(runner.model.weight, expected)
+        assert runner.train_state.global_step == 1
+
+    @pytest.mark.parametrize("criterion", [nn.CrossEntropyLoss, nn.NLLLoss])
+    def test_valid_positions(self, runner_factory, criterion):
+        runner = runner_factory({"device": "cpu"}, runner_type=WeightedLossRunner)
+        runner.criterion = criterion(weight=torch.tensor([1.0, 2.0]))
+        row = torch.tensor([1.0, 0.0]).log_softmax(0)
+        scores = NestedTensor([row.view(2, 1, 1).expand(-1, n, -1) for n in (1, 3)])
+        # Both padded entries have nonzero class weights but no prediction.
+        labels = torch.tensor([[[0], [1], [1]], [[0], [0], [0]]])
+        ref = runner.criterion(runner.model(row[:, None]).T, torch.tensor([0]))
+        expected = runner.model.weight - 0.1 * torch.autograd.grad(ref, runner.model.weight)[0]
+
+        _, evaluated = runner.evaluate_step((scores, labels))
+        _, trained = runner.train_step((scores, labels))
+        torch.testing.assert_close(evaluated, ref)
+        torch.testing.assert_close(trained, ref)
+        torch.testing.assert_close(runner.model.weight, expected)
+
+    def test_explicit_contributions(self, runner_factory):
+        class Regression(WeightedLossRunner):
+            def compute_loss(self, pred, target):
+                return Loss((pred - target).square().sum(), target.numel())
+
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=Regression)
+        runner.criterion = None
+        batches = [(torch.full((n, 1), x), torch.zeros(n, 1)) for n, x in ((1, 1.0), (3, 3.0))]
+        runner.dataloaders["train"] = batches
+        assert runner.train_epoch()["loss"] == pytest.approx(7.0)
+        assert runner.model.weight.item() == pytest.approx(-0.4)
+
+    @pytest.mark.parametrize("override", [True, False])
+    def test_batch_weights(self, runner_factory, override):
+        class Weighted(TinyTorchRunner):
+            def _get_loss_normalizer(self, data):
+                return data["weight"]
+
+        runner = runner_factory(
+            {"device": "cpu", "accum_steps": 2}, runner_type=Weighted if override else TinyTorchRunner
+        )
+        runner.criterion = nn.CrossEntropyLoss()
+        key = "weight" if override else "loss_normalizer"
+        batches = [
+            {"input": torch.full((1, 4), x), "target": torch.tensor([0]), key: weight}
+            for x, weight in ((4.0, 0.0), (1.0, 1.0))
+        ]
+        runner.dataloaders["train"] = runner.dataloaders["val"] = batches
+        ref = runner.criterion(runner.model(batches[1]["input"]), batches[1]["target"])
+        expected = runner.model.weight - 0.1 * torch.autograd.grad(ref, runner.model.weight)[0]
+        assert runner.evaluate_epoch("val")["loss"] == pytest.approx(ref.item())
+        assert runner.train_epoch()["loss"] == pytest.approx(ref.item())
+        torch.testing.assert_close(runner.model.weight, expected)
+
+    def test_criterion_hook(self, runner_factory):
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=TinyTorchRunner)
+        runner.criterion = nn.CrossEntropyLoss(weight=torch.tensor([0.5, 1.0]), label_smoothing=0.2)
+        runner.criterion.register_forward_hook(lambda module, args, output: 2 * output)
+        x, y = torch.eye(4)[:2], torch.arange(2)
+        expected = runner.criterion(runner.model(x), y)
+        runner.dataloaders["train"] = list(zip(x.split(1), y.split(1)))
+        assert runner.train_epoch()["loss"] == pytest.approx(expected.item())
+
+    def test_inactive_branch(self, runner_factory):
+        class Branches(nn.ModuleList):
+            def forward(self, index):
+                return self[index](torch.ones(1, 1))
+
+        class Branch(WeightedLossRunner):
+            def compute_loss(self, pred, target):
+                return Loss(pred.sum(), active=target)
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.model = Branches([nn.Linear(1, 1, bias=False) for _ in range(2)])
+                self.optimizer = optim.SGD(self.model.parameters(), lr=0.1, weight_decay=0.5)
+
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=Branch)
+        ignored = runner.model[1].weight.detach().clone()
+        runner.dataloaders["train"] = [(0, True), (1, False)]
+        runner.train_epoch()
+        torch.testing.assert_close(runner.model[1].weight, ignored)
+
+    @pytest.mark.parametrize(
+        "criterion", [nn.MSELoss(), nn.MultiLabelSoftMarginLoss(), nn.KLDivLoss(reduction="batchmean")]
+    )
+    def test_ragged_mean(self, runner_factory, criterion):
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=WeightedLossRunner)
+        runner.criterion = criterion
+        batches = [
+            NestedTensor([torch.full((n, 1), x) for n in lengths], batch_first=False)
+            for lengths, x in [((1, 3), -1.0), ((3, 3), -3.0)]
+        ]
+        runner.dataloaders["train"] = [(x, torch.ones_like(x.tensor)) for x in batches]
+        valid = torch.cat([x.values() for x in batches])
+        loss = criterion(runner.model(valid), torch.ones_like(valid))
+        if criterion.reduction == "batchmean":
+            loss = loss * len(valid) / sum(x.size(1) for x in batches)
+        expected = runner.model.weight - 0.1 * torch.autograd.grad(loss, runner.model.weight)[0]
+        assert runner.train_epoch()["loss"] == pytest.approx(loss.item())
+        torch.testing.assert_close(runner.model.weight, expected)
+
+    @pytest.mark.parametrize("kind", ["mse", "ce"])
+    def test_half_mean(self, runner_factory, kind):
+        class HalfOutput(nn.Module):
+            def forward(self, value):
+                if kind == "ce":
+                    value = torch.cat((value, torch.zeros_like(value)), dim=1)
+                return value.half()
+
+        runner = runner_factory({"device": "cpu", "skip_nonfinite_loss": True}, runner_type=WeightedLossRunner)
+        runner.model = nn.Sequential(runner.model, HalfOutput())
+        inputs = torch.full((32768, 1), 3.0)
+        if kind == "ce":
+            runner.criterion = nn.CrossEntropyLoss()
+            targets = torch.ones(len(inputs), dtype=torch.long)
+        else:
+            targets = torch.zeros_like(inputs, dtype=torch.half)
+        scores = runner.model(inputs).float()
+        reference = runner.criterion(scores, targets if kind == "ce" else targets.float())
+        weight = runner.model[0].weight
+        expected = weight.detach() - 0.1 * torch.autograd.grad(reference, weight)[0]
+        _, loss = runner.train_step((inputs, targets))
+        torch.testing.assert_close(loss.float(), reference)
+        torch.testing.assert_close(weight, expected, rtol=1e-3, atol=1e-4)
+
+    def test_hooked_mean(self, runner_factory):
+        runner = runner_factory({"device": "cpu"}, runner_type=TinyTorchRunner)
+        runner.criterion = nn.CrossEntropyLoss(weight=torch.tensor([1.0, 2.0]), label_smoothing=0.2)
+        runner.criterion.register_forward_pre_hook(
+            lambda _, args, kwargs: ((args[0],), {"target": args[1]}), with_kwargs=True
+        )
+        runner.criterion.register_forward_hook(lambda _, args, loss: loss.square())
+        x, y = torch.eye(4)[:2], torch.tensor([0, 1])
+        ref = runner.criterion(runner.model(x), y)
+        _, actual = runner.train_step((x, y))
+        torch.testing.assert_close(actual, ref)
+
+    @pytest.mark.parametrize("reduction", ["mean", "sum"])
+    def test_scalar_steps(self, runner_factory, reduction):
+        class ScalarStep(WeightedLossRunner):
+            def evaluate_step(self, data):
+                pred = self.model(data["input"])
+                return pred, self.criterion(pred, data["target"])
+
+            def train_step(self, data):
+                pred, loss = self.evaluate_step(data)
+                self.backward(loss)
+                self.step()
+                return pred, loss.detach()
+
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=ScalarStep)
+        runner.criterion = nn.MSELoss(reduction=reduction)
+        batches = []
+        for value, lengths in [(1.0, (1, 0)), (3.0, (2, 1))]:
+            inputs = NestedTensor([torch.full((n, 1), value) for n in lengths])
+            batch = {"input": inputs, "target": torch.zeros_like(inputs.tensor)}
+            if reduction == "sum":
+                batch["loss_normalizer"] = sum(lengths)
+            batches.append(batch)
+        runner.dataloaders["val"] = runner.dataloaders["train"] = batches
+        assert runner.evaluate_epoch("val")["loss"] == pytest.approx(7.0)
+        assert runner.train_epoch()["loss"] == pytest.approx(7.0)
+        assert runner.model.weight.item() == pytest.approx(-0.4)
+
+    def test_custom_mean(self, runner_factory):
+        class SampleLoss(nn.MSELoss):
+            def forward(self, inputs, target):
+                return (inputs - target).square().mean()
+
+        runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=WeightedLossRunner)
+        runner.criterion = SampleLoss()
+        runner.dataloaders["train"] = [
+            (torch.ones(1, 1), torch.zeros(1, 1)),
+            (torch.full((3, 1), 3.0), torch.zeros(3, 1)),
+        ]
+        assert runner.train_epoch()["loss"] == pytest.approx(7.0)
+        assert runner.model.weight.item() == pytest.approx(-0.4)
 
     @pytest.mark.parametrize("amp", [False, True])
     def test_discarded_adamw_update(self, amp) -> None:
@@ -1658,7 +1943,7 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
-    @pytest.mark.parametrize("kind", ["ce", "nll", "mse"])
+    @pytest.mark.parametrize("kind", ["ce", "nll", "mse", "margin", "multilabel", "softmargin", "hinge", "multimargin"])
     @pytest.mark.parametrize("reduction", ["mean", "sum"])
     def test_accumulated_criterion_matches_concatenated_batch(self, kind, reduction) -> None:
         runner = WeightedLossRunner(
@@ -1668,15 +1953,27 @@ class TestTorchRunnerEpochExecution:
             linear = nn.Linear(2, 2, bias=False, dtype=torch.float64)
             runner.model = nn.Sequential(linear, nn.LogSoftmax(dim=1)) if kind == "nll" else linear
             weight = torch.tensor([0.25, 1.75], dtype=torch.float64)
-            runner.criterion = (
-                nn.MSELoss(reduction=reduction)
-                if kind == "mse"
-                else (nn.NLLLoss if kind == "nll" else nn.CrossEntropyLoss)(weight=weight, reduction=reduction)
-            )
+            runner.criterion = {
+                "ce": nn.CrossEntropyLoss(weight=weight, reduction=reduction),
+                "nll": nn.NLLLoss(weight=weight, reduction=reduction),
+                "mse": nn.MSELoss(reduction=reduction),
+                "margin": nn.MultiMarginLoss(reduction=reduction),
+                "multilabel": nn.MultiLabelSoftMarginLoss(reduction=reduction),
+                "softmargin": nn.SoftMarginLoss(reduction=reduction),
+                "hinge": nn.HingeEmbeddingLoss(reduction=reduction),
+                "multimargin": nn.MultiLabelMarginLoss(reduction=reduction),
+            }[kind]
             runner.optimizer = optim.SGD(runner.model.parameters(), lr=0.1)
             runner._bind_optimizer_container()
             inputs = torch.tensor([[1.0, 2.0], [2.0, -1.0], [-1.0, 3.0], [0.5, -2.0]], dtype=torch.float64)
-            target = torch.zeros_like(inputs) if kind == "mse" else torch.tensor([-100, 0, 1, 1])
+            if kind in ("ce", "nll"):
+                target = torch.tensor([-100, 0, 1, 1])
+            elif kind == "margin":
+                target = torch.tensor([1, 0, 1, 1])
+            elif kind == "multimargin":
+                target = torch.tensor([[1, -1], [0, 1], [0, -1], [1, -1]])
+            else:
+                target = torch.ones_like(inputs)
             expected = [parameter.detach().clone() for parameter in runner.model.parameters()]
             loss = runner.criterion(runner.model(inputs), target)
             gradients = torch.autograd.grad(loss, tuple(runner.model.parameters()))
@@ -1743,7 +2040,8 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
-    def test_token_weighted_loss(self) -> None:
+    @pytest.mark.parametrize("direct", [False, True])
+    def test_token_weighted_loss(self, direct) -> None:
         runner = WeightedLossRunner({"logging.enabled": False, "accum_steps": 2, "logging.interval": 0})
         runner.dataloaders["train"] = [
             (torch.ones((1, 1)), torch.zeros((1, 1))),
@@ -1751,10 +2049,14 @@ class TestTorchRunnerEpochExecution:
         ]
 
         try:
-            result = runner.train_epoch("train")
+            if direct:
+                for batch in runner.dataloaders["train"]:
+                    runner.train_step(batch)
+            else:
+                result = runner.train_epoch("train")
+                assert result["loss"] == pytest.approx(7.0)
             assert runner.model is not None
             assert runner.unwrap(runner.model).weight.detach().item() == pytest.approx(-0.4)
-            assert result["loss"] == pytest.approx(7.0)
             assert runner.train_state.global_step == 1
         finally:
             runner.close()
@@ -1797,6 +2099,12 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
+    def test_zero_weight_direct_step(self, runner_factory) -> None:
+        runner = runner_factory({"device": "cpu"}, runner_type=WeightedLossRunner)
+        runner.train_step({"input": torch.ones(1, 1), "target": torch.zeros(1, 1), "loss_normalizer": 0.0})
+        assert runner.train_state.global_step == 0
+        torch.testing.assert_close(runner.model.weight, torch.ones(1, 1))
+
     def test_explicit_loss_normalizer(self) -> None:
         runner = WeightedLossRunner({"logging.enabled": False, "accum_steps": 2})
         runner.dataloaders["train"] = [
@@ -1825,8 +2133,11 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
-    def test_mask_loss_normalizer(self) -> None:
+    @pytest.mark.parametrize("objective,expected", [("implicit", 5), ("sum", 10), ("mean", 5)])
+    def test_targetless_loss(self, objective, expected):
         runner = MaskWeightedLossRunner({"logging.enabled": False, "accum_steps": 2})
+        if objective != "implicit":
+            runner.criterion = lambda pred, _: Loss(pred.square(), None if objective == "sum" else 1)
         runner.dataloaders["train"] = [
             {
                 "input": {
@@ -1844,7 +2155,7 @@ class TestTorchRunnerEpochExecution:
 
         try:
             result = runner.train_epoch("train")
-            assert result["loss"] == pytest.approx(3.0)
+            assert result["loss"] == pytest.approx(expected)
         finally:
             runner.close()
 
@@ -2385,6 +2696,22 @@ class TestTorchRunnerStepExecution:
             assert capsys.readouterr().out.count("training on train [2/2]") == 1
         finally:
             runner.close()
+
+    @pytest.mark.parametrize("next_split", [False, True])
+    def test_zero_weight_split(self, runner_factory, next_split):
+        runner = runner_factory({"device": "cpu", "steps": 1, "ckpt.enabled": False}, runner_type=WeightedLossRunner)
+        batch = {"input": torch.ones(1, 1), "target": torch.zeros(1, 1)}
+        runner.dataloaders["empty"] = [{**batch, "loss_normalizer": 0.0}]
+        if next_split:
+            runner.dataloaders["valid"] = [batch]
+            runner.train_steps(["empty", "valid"], [])
+            assert runner.train_state.global_step == 1
+            torch.testing.assert_close(runner.model.weight, torch.tensor([[0.8]]))
+        else:
+            with pytest.warns(RuntimeWarning, match="no progress"):
+                runner.train_steps(["empty"], [])
+            assert runner.train_state.global_step == 0
+            torch.testing.assert_close(runner.model.weight, torch.ones(1, 1))
 
     def test_shared_split_budget(self, tmp_path: Path) -> None:
         runner = StreamingEpochRunner(

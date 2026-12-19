@@ -27,9 +27,10 @@ import re
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
+from functools import partial
 from itertools import islice
 from time import perf_counter
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 from warnings import warn
 
 import torch
@@ -39,9 +40,8 @@ from chanfig import NestedDict
 from torch import distributed as dist
 from torch import nn, optim, utils
 from torch.backends import cudnn
-from torch.nn import functional as F
 from torch.nn.utils import clip_grad_value_
-from torchdata.stateful_dataloader import StatefulDataLoader
+from torchdata.stateful_dataloader import Stateful, StatefulDataLoader
 from torchdata.stateful_dataloader.sampler import BatchSampler as StatefulBatchSampler
 from torchdata.stateful_dataloader.sampler import RandomSampler as StatefulRandomSampler
 from torchmetrics import Metric as TorchMetric
@@ -70,6 +70,7 @@ from .base_runner import BaseRunner
 from .checkpoints import TorchDistributedCheckpointManager, TorchFTCheckpointManager
 from .compile import Compiler
 from .config import RunnerConfig, normalize_stack_name
+from .loss import Loss, LossBatch, as_loss, criterion_loss, normalizer
 from .mixins import Fp8Mixin
 from .telemetry import LoopTelemetry, RuntimeDiagnostics
 from .utils import RunnerMode, get_precision, on_main_process
@@ -121,6 +122,80 @@ def _local_reduction_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return replicated.to_local()
 
 
+class _PaddingIndex(int):
+    """A repeated index that keeps a collective in step on the shorter shard."""
+
+
+class _PaddingBatch(NamedTuple):
+    data: Any
+
+
+class _PaddedShard:
+    """Carry the sampler's padding marker through map-style fetching and collation."""
+
+    def __init__(self, dataset, collate):
+        self.dataset = dataset
+        self.collate = collate
+        # torchdata checks the state protocol without calling __getattr__.
+        if isinstance(dataset, Stateful):
+            self.state_dict = dataset.state_dict
+            self.load_state_dict = dataset.load_state_dict
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "dataset"), name)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        if isinstance(index, _PaddingIndex):
+            return _PaddingBatch(self.dataset[int(index)])
+        return self.dataset[index]
+
+    def __getitems__(self, indices):
+        # Padding always occupies a batch of its own. Preserve batched reads.
+        padding = isinstance(indices[0], _PaddingIndex)
+        if padding:
+            indices = [int(indices[0])]
+        fetch = getattr(self.dataset, "__getitems__", None)
+        items = fetch(indices) if fetch else [self.dataset[i] for i in indices]
+        return _PaddingBatch(items) if padding else items
+
+    def collate_batch(self, items):
+        if isinstance(items, _PaddingBatch):
+            return _PaddingBatch(self.collate(items.data))
+        return self.collate(items)
+
+
+class _EvaluationSampler(utils.data.DistributedSampler):
+    """Keep equal step counts without mixing repeated indices into a real batch."""
+
+    def __init__(self, dataset, degree, rank, *, batch_size, shuffle, seed=0):
+        super().__init__(dataset, num_replicas=degree, rank=rank, shuffle=shuffle, seed=seed)
+        size = len(range(rank, len(dataset), degree))
+        # DistributedSampler adds at most one index per rank. Only keep it
+        # when omitting it would skip a collective on the other ranks.
+        self.size = size
+        self.pad = size < self.num_samples and size % batch_size == 0
+
+    def __iter__(self):
+        indices = super().__iter__()
+        yield from islice(indices, self.size)
+        if self.pad:
+            yield _PaddingIndex(next(indices))
+
+    def __len__(self):
+        return self.size + int(self.pad)
+
+    def prepare(self, collate, batched):
+        if not self.pad:
+            return self.dataset, collate
+        if collate is None:
+            collate = utils.data.default_collate if batched else utils.data.default_convert
+        shard = _PaddedShard(self.dataset, collate)
+        return shard, shard.collate_batch
+
+
 class TorchRunner(Fp8Mixin, BaseRunner):
     r"""
     PyTorch-native runner for training, evaluation, and inference.
@@ -170,12 +245,15 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     _profiler: Any | None = None
     _profiler_trace_dir: str | None = None
     _profiler_operator_table_rows: int = 100
-    _pending_loss_normalizer: float | None = None
-    _pending_loss_reduction: str | None = None
+    _current_batch: LossBatch | None = None
+    _evaluation_padding: bool = False
+    _loss_reporting_reduction: str | None = None
+    _accumulation_unit: float = 1.0
     _accumulation_divisor_local: float = 0.0
     _accumulation_divisor_total: float | None = None
     _accumulation_mode: str | None = None
     _train_window_will_flush: bool = False
+    _last_window_empty: bool = False
     _optimizer_parameter_cache: OptimizerParameterCache | None = None
     _supports_torchft_runtime: bool = True
 
@@ -203,7 +281,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
     def __post_init__(self):
         self._construct_model()
-        self._pending_loss_normalizer = None
         self._accumulation_divisor_local = 0.0
         self._accumulation_mode = None
         self._train_window_will_flush = False
@@ -1284,6 +1361,21 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             sampler = kwargs.pop("sampler", None)
             if sampler is None:
                 sampler = self.build_datasampler(dataset, split=k, shuffle=shuffle)
+                if (
+                    type(sampler) is utils.data.DistributedSampler
+                    and not is_train_split
+                    and k in self.evaluate_splits
+                    and not kwargs["drop_last"]
+                    and not sampler.drop_last
+                ):
+                    sampler = _EvaluationSampler(
+                        dataset,
+                        *self._evaluation_data_parallel_info(),
+                        batch_size=kwargs.get("batch_size") or 1,
+                        shuffle=sampler.shuffle,
+                        seed=sampler.seed,
+                    )
+                    dataset, collate_fn = sampler.prepare(collate_fn, kwargs.get("batch_size", 1) is not None)
                 if type(sampler) is StatefulRandomSampler:
                     # Loader worker seeds and sampler replay must not advance each other's RNG.
                     sampler.generator = torch.Generator().set_state(kwargs["generator"].get_state())
@@ -1377,133 +1469,113 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             return float(value.detach().item())
         return None
 
-    def _mapping_loss_normalizer(self, mapping: Mapping[str, Any] | None) -> float | None:
-        if mapping is None:
-            return None
-        for key in ("loss_normalizer", "num_valid_tokens", "valid_tokens", "num_tokens", "token_count"):
-            if key in mapping:
-                normalizer = self._as_float_or_none(mapping[key])
-                if normalizer is not None:
-                    if not math.isfinite(normalizer) or normalizer < 0:
-                        raise ValueError("loss normalizer must be finite and nonnegative")
-                    return normalizer
-        return None
+    @property
+    def has_objective(self) -> bool:
+        """Whether this runner can supply a training objective."""
+        return self.criterion is not None or type(self).compute_loss is not TorchRunner.compute_loss
 
     def _tensor_loss_normalizer(self, target: Any) -> float | None:
-        if not torch.is_tensor(target):
-            return None
-        if isinstance(self.criterion, nn.CrossEntropyLoss) and target.is_floating_point():
-            class_dim = 1 if target.ndim > 1 else 0
-            return float(target.numel() // target.shape[class_dim])
-        ignore_index = getattr(self.criterion, "ignore_index", None)
-        if ignore_index is not None:
-            valid = target != int(ignore_index)
-            weight = getattr(self.criterion, "weight", None)
-            if isinstance(self.criterion, (nn.CrossEntropyLoss, nn.NLLLoss)) and weight is not None:
-                return float(weight.to(device=target.device)[target[valid]].sum().item())
-            return float(valid.sum().item())
-        if getattr(self.criterion, "reduction", None) == "mean":
-            return float(target.numel())
-        return None
+        count = normalizer(self.criterion, target)
+        return None if count is None else float(count)
 
     def _get_loss_normalizer(self, data: Any) -> float | None:
+        """An optional batch weight. The objective owns its intrinsic denominator."""
+        mappings: tuple[Any, ...]
         if isinstance(data, Mapping):
-            explicit = self._mapping_loss_normalizer(data)
-            if explicit is not None:
-                return explicit
-
-            target = data.get("target")
-            if isinstance(target, Mapping):
-                explicit = self._mapping_loss_normalizer(target)
-                if explicit is not None:
-                    return explicit
-            if target is not None:
-                normalizer = self._tensor_loss_normalizer(target)
-                if normalizer is not None:
-                    return normalizer
-
-            inputs = data.get("input")
-            if isinstance(inputs, Mapping):
-                attention_mask = inputs.get("attention_mask")
-                if isinstance(attention_mask, torch.Tensor):
-                    return float(attention_mask.detach().sum().item())
-            return None
-
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            target = data[1] if len(data) > 1 else None
-            if isinstance(target, Mapping):
-                explicit = self._mapping_loss_normalizer(target)
-                if explicit is not None:
-                    return explicit
-            if target is not None:
-                normalizer = self._tensor_loss_normalizer(target)
-                if normalizer is not None:
-                    return normalizer
-        return None
-
-    def _explicit_loss_normalizer(self, data: Any) -> float | None:
-        mappings: list[Any] = []
-        if isinstance(data, Mapping):
-            mappings.extend((data, data.get("target")))
+            mappings = (data, data.get("target"))
         elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)) and len(data) > 1:
-            mappings.append(data[1])
+            mappings = (data[1],)
+        else:
+            return None
         for mapping in mappings:
             if isinstance(mapping, Mapping):
-                normalizer = self._mapping_loss_normalizer(mapping)
-                if normalizer is not None:
-                    return normalizer
+                weight = self._as_float_or_none(mapping.get("loss_normalizer"))
+                if weight is not None:
+                    return weight
         return None
 
-    def _get_loss_reduction(self, data: Any = None) -> str:
-        """Describe the scalar loss before the accumulation window is normalized.
+    def compute_loss(self, pred: Any, target: Any) -> Loss | None:
+        """Return the additive objective for the actual prediction and target.
 
-        A mean is weighted by its actual denominator. A sum stays additive;
-        providing an explicit normalizer instead declares a summed numerator
-        whose desired denominator is that metadata value. Unknown criteria keep
-        the historical microbatch-mean behavior.
+        Custom criteria may return Loss directly. Override this method when
+        supervision depends on model outputs beyond a standard criterion.
         """
-        if getattr(self.criterion, "reduction", None) != "sum":
-            return "mean"
-        return "normalized_sum" if self._explicit_loss_normalizer(data) is not None else "sum"
-
-    def _compute_loss(self, pred: Any, target: Any) -> torch.Tensor | None:
-        """Evaluate a criterion while giving an empty CE/NLL mean a zero VJP."""
-        criterion = self.criterion
-        if criterion is None:
+        if self.criterion is None:
             return None
-        if isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)):
-            normalizer = self._tensor_loss_normalizer(target)
-            if normalizer == 0 and criterion.reduction == "mean":
-                if isinstance(criterion, nn.CrossEntropyLoss):
-                    return F.cross_entropy(
-                        pred,
-                        target,
-                        weight=criterion.weight,
-                        ignore_index=criterion.ignore_index,
-                        reduction="sum",
-                        label_smoothing=criterion.label_smoothing,
-                    )
-                return F.nll_loss(
-                    pred, target, weight=criterion.weight, ignore_index=criterion.ignore_index, reduction="sum"
+        return criterion_loss(self.criterion, pred, target)
+
+    def _resolve_loss(self, terms: Loss) -> tuple[Loss, float]:
+        """Apply an optional batch weight once and record the reporting terms."""
+        denominator = None if terms.denominator is None else float(terms.denominator)
+        active = bool(terms.active)
+        batch = self._current_batch
+        if denominator is not None and (not math.isfinite(denominator) or denominator < 0):
+            raise ValueError("loss normalizer must be finite and nonnegative")
+        weight = batch.weight if batch is not None else None
+        scale = 1.0
+        if weight is not None:
+            active = active and weight > 0
+            if denominator is not None:
+                scale = weight / (denominator or 1.0)
+            denominator = weight
+        if not active and denominator is not None:
+            denominator = 0.0
+        resolved = Loss(terms.numerator if scale == 1.0 else terms.numerator * scale, denominator, active)
+        if batch is not None:
+            batch.result = Loss(resolved.numerator.detach(), denominator, active)
+        return resolved, scale
+
+    def _reported_loss(self, batch: LossBatch, loss: torch.Tensor | None, data: Any, pred: Any = None):
+        """Collect the same objective used for backward, even for a custom train_step."""
+        if batch.result is None:
+            weight = batch.weight
+            if weight is None and getattr(self.criterion, "reduction", None) != "sum":
+                count = normalizer(
+                    self.criterion, batch.target, batch.prediction if batch.prediction is not None else pred
                 )
-        return criterion(pred, target)
+                weight = None if count is None else float(count)
+            return self._loss_for_reporting(loss, weight, data), weight
+        terms = batch.result
+        if not terms.active:
+            return terms.value(), 0.0
+        self._loss_reporting_reduction = "sum" if terms.denominator is None else "mean"
+        return terms.value(), terms.denominator
 
     def _loss_for_reporting(self, loss: torch.Tensor | None, normalizer: float | None, data: Any):
-        self._loss_reporting_reduction = self._get_loss_reduction(data)
-        if loss is not None and self._loss_reporting_reduction == "normalized_sum":
-            return loss / normalizer if normalizer else loss * 0
+        summed = getattr(self.criterion, "reduction", None) == "sum"
+        self._loss_reporting_reduction = "sum" if summed and normalizer is None else "mean"
+        if loss is not None and normalizer == 0:
+            return torch.zeros_like(loss)
+        if loss is not None and summed and normalizer is not None:
+            return loss / normalizer
         return loss
 
+    def _loss_totals(self, loss: torch.Tensor, loss_n: float | None) -> tuple[torch.Tensor, float]:
+        """Get local sums before cross-rank averaging."""
+        value = _local_reduction_tensor(loss.detach()).to(dtype=torch.float64)
+        if value.ndim > 0:
+            value = value.mean()
+        if loss_n is None:
+            return value, 1.0
+        return (value if loss_n == 0 else value * loss_n), loss_n
+
     def _update_loss_meter(self, loss: torch.Tensor, normalizer: float | None) -> None:
-        weight = 1.0 if self._loss_reporting_reduction == "sum" or normalizer is None else normalizer
-        self.meters.loss.update(loss.detach(), n=weight)
+        total, weight = self._loss_totals(loss, normalizer)
+        self.meters.loss.update_total(total, n=weight)
 
     def _sum_loss_for_reporting(self, loss: torch.Tensor) -> torch.Tensor:
         return self.all_reduce(loss, op=dist.ReduceOp.SUM)
 
     def get_epoch_result(self) -> RoundDict:
         result = super().get_epoch_result()
-        if getattr(self, "_loss_reporting_reduction", None) == "sum":
+        summed = getattr(self, "_loss_reporting_reduction", None) == "sum"
+        if isinstance(self.model, nn.parallel.DistributedDataParallel):
+            # Empty ranks have no local reduction, but must join the same
+            # final collective as ranks that contributed a sum.
+            flag = torch.tensor(int(summed), device=self.all_reduce_device())
+            self.all_reduce(flag, op=dist.ReduceOp.MAX)
+            summed = bool(flag.item())
+        if summed:
             meter = self.meters.get("loss")
             loss = torch.as_tensor(
                 0.0 if meter is None else meter.sum, dtype=torch.float64, device=self.all_reduce_device()
@@ -1604,17 +1676,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Detach and all-reduce weighted loss tensor for logging."""
         if loss is None:
             return None
-        loss_value = _local_reduction_tensor(loss.detach()).to(dtype=torch.float64)
-        if loss_value.ndim > 0:
-            loss_value = loss_value.mean()
-        normalizer = float(loss_n) if loss_n is not None else 1.0
+        total, normalizer = self._loss_totals(loss, loss_n)
         summed = getattr(self, "_loss_reporting_reduction", None) == "sum"
-        if summed:
-            normalizer = 1.0
         payload_device = self.all_reduce_device()
         payload = torch.stack(
             (
-                loss_value.to(device=payload_device) * normalizer,
+                total.to(device=payload_device),
                 torch.tensor(normalizer, dtype=torch.float64, device=payload_device),
             )
         )
@@ -1624,55 +1691,33 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         return payload[0] if summed else payload[0] / payload[1]
 
     def _reset_accumulation_normalization(self) -> None:
-        """Clear the per-window accumulation state.
-
-        Called at loop start and on every optimizer flush. After reset, the
-        next call to `_scaled_loss_for_backward` re-classifies the window mode
-        from its first batch's normalizer.
-        """
-        self._pending_loss_normalizer = None
-        self._pending_loss_reduction = None
+        self._accumulation_unit = 1.0
         self._accumulation_divisor_local = 0.0
         self._accumulation_divisor_total = None
         self._accumulation_mode = None
 
-    def _loss_scale_for_backward(self) -> float:
-        """Consume the pending loss-normalizer signal and return this micro-step's loss scale."""
-        loss_normalizer = self._pending_loss_normalizer
-        reduction = self._pending_loss_reduction or self._get_loss_reduction()
-        mode = reduction if reduction != "mean" else ("weighted" if loss_normalizer is not None else "uniform")
-        if self._accumulation_mode is None:
-            self._accumulation_mode = mode
-
-        if self._accumulation_mode != mode:
-            raise ValueError("loss reduction or normalization changed within the current accumulation window")
-        if mode in {"weighted", "normalized_sum"} and loss_normalizer is None:
-            raise ValueError(
-                "loss normalizer became unavailable within the current accumulation window. "
-                "Override `train_step()` or provide consistent batch metadata for weighted normalization."
-            )
-        normalizer = float(loss_normalizer) if loss_normalizer is not None else 1.0
-        if not math.isfinite(normalizer) or normalizer < 0:
-            raise ValueError("loss normalizer must be finite and nonnegative")
-        self._accumulation_divisor_local += normalizer
-        self._pending_loss_normalizer = None
-        self._pending_loss_reduction = None
-        return normalizer if mode == "weighted" else 1.0
-
-    def _scaled_loss_for_backward(self, loss: torch.Tensor) -> torch.Tensor:
-        """Scale and accumulate loss for one micro-step inside an accumulation window.
-
-        Means are multiplied by their real denominator and summed before one
-        global division. A sum remains additive unless an explicit batch
-        normalizer declares the denominator of that summed numerator. Empty
-        microbatches contribute zero numerator and zero denominator. Unknown
-        criteria without metadata retain uniform microbatch averaging.
-
-        Loop overrides may publish ``_pending_loss_normalizer`` before calling
-        ``backward``; a window must use a consistent reduction convention.
-        """
-        scale = self._loss_scale_for_backward()
-        return loss * scale
+    def _record_loss_weight(
+        self, denominator: float | None, *, active: bool = True, mode: str | None = None, unit: float = 1.0
+    ) -> None:
+        """Inactive microbatches cannot choose a reduction for the rest of the window."""
+        if mode is None:
+            if not active:
+                if self._accumulation_mode is None:
+                    self._accumulation_mode = "empty"
+                return
+            mode = "sum" if denominator is None else "weighted"
+        if self._accumulation_mode in (None, "empty"):
+            # A common unit cancels at optimizer_step. It keeps the upstream
+            # gradient of a local mean near one even for large FP16 batches.
+            self._accumulation_unit = unit
+        elif self._accumulation_mode != mode:
+            raise ValueError("loss reduction changed within the current accumulation window")
+        elif unit > self._accumulation_unit:
+            self._scale_optimizer_gradients(self._accumulation_unit / unit)
+            self._accumulation_unit = unit
+        self._accumulation_mode = mode
+        if active:
+            self._accumulation_divisor_local += 1.0 if denominator is None else denominator
 
     def _gradient_scale_for_step(self) -> float | None:
         if self._accumulation_mode is None:
@@ -1683,7 +1728,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             return 0.0
         if self._accumulation_mode == "sum":
             return float(max(self._loss_normalizer_sync_divisor(), 1))
-        return float(max(self._loss_normalizer_sync_divisor(), 1)) / total
+        return self._accumulation_unit * max(self._loss_normalizer_sync_divisor(), 1) / total
 
     def _accumulation_is_empty(self) -> bool:
         return self._accumulation_mode is not None and self._accumulation_divisor_total == 0
@@ -1913,13 +1958,20 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Validation covers the dataset within each native replica group."""
         return self.world_size, self.rank
 
+    def build_evaluation_dataset(self, dataset: Any) -> Any:
+        """Provide an independent origin for validation when the dataset owns state."""
+        if isinstance(dataset, utils.data.IterableDataset) or callable(getattr(dataset, "load_state_dict", None)):
+            raise TypeError("stateful or iterable validation datasets must provide build_evaluation_dataloader(split)")
+        return dataset
+
     def build_evaluation_dataloader(self, split: str):
         """Provide a validation loader starting at its sample-index origin.
 
         Only training-time validation calls this factory. Native
         map-style loaders with standard samplers are reconstructed from public
-        configuration at epoch zero. Custom loaders, stateful datasets and
-        iterable streams must override this hook to define their fresh origin.
+        configuration at epoch zero. Stateful datasets can override
+        `build_evaluation_dataset`. Custom loaders and iterable streams
+        must supply their fresh origin here.
         Standalone evaluation continues to consume the caller's original loader.
         """
         # ParallelRunner exposes StepProxyLoader views via __getitem__; its
@@ -1930,9 +1982,10 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             return source
         if type(source) not in (utils.data.DataLoader, StatefulDataLoader):
             raise TypeError("custom validation loaders must provide build_evaluation_dataloader(split)")
-        dataset = source.dataset
-        if isinstance(dataset, utils.data.IterableDataset) or callable(getattr(dataset, "load_state_dict", None)):
-            raise TypeError("stateful or iterable validation datasets must provide build_evaluation_dataloader(split)")
+        dataset, collate = source.dataset, source.collate_fn
+        if isinstance(dataset, _PaddedShard):
+            dataset, collate = dataset.dataset, dataset.collate
+        dataset = self.build_evaluation_dataset(dataset)
 
         def generator(original):
             seed = torch.initial_seed() if self.config.seed is None else int(self.config.seed) + self.rank
@@ -1941,16 +1994,22 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         sampler = source.sampler
         if type(sampler) is utils.data.SequentialSampler:
             sampler = utils.data.SequentialSampler(dataset)
-        elif type(sampler) is utils.data.distributed.DistributedSampler:
+        elif type(sampler) in (utils.data.DistributedSampler, _EvaluationSampler):
             degree, rank = self._evaluation_data_parallel_info()
-            sampler = utils.data.distributed.DistributedSampler(
-                dataset,
-                num_replicas=degree,
-                rank=rank,
-                shuffle=sampler.shuffle,
-                seed=sampler.seed,
-                drop_last=sampler.drop_last,
-            )
+            if sampler.drop_last or source.drop_last:
+                sampler = utils.data.DistributedSampler(
+                    dataset, degree, rank, shuffle=sampler.shuffle, seed=sampler.seed, drop_last=sampler.drop_last
+                )
+            else:
+                sampler = _EvaluationSampler(
+                    dataset,
+                    degree,
+                    rank,
+                    batch_size=source.batch_size or 1,
+                    shuffle=sampler.shuffle,
+                    seed=sampler.seed,
+                )
+                dataset, collate = sampler.prepare(collate, source.batch_sampler is not None)
         elif type(sampler) in (utils.data.RandomSampler, StatefulRandomSampler):
             sampler = type(sampler)(
                 dataset,
@@ -1964,7 +2023,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             name: getattr(source, name)
             for name in (
                 "num_workers",
-                "collate_fn",
                 "pin_memory",
                 "timeout",
                 "worker_init_fn",
@@ -1978,6 +2036,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             if hasattr(source, name)
         }
         kwargs["generator"] = generator(source.generator)
+        kwargs["collate_fn"] = collate
         if source.batch_size is None and source.batch_sampler is not None:
             batch_sampler = source.batch_sampler
             if type(batch_sampler) not in (utils.data.BatchSampler, StatefulBatchSampler):
@@ -2004,8 +2063,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             "split",
             "_evaluation_result_index",
             "_loss_reporting_reduction",
-            "_pending_loss_normalizer",
-            "_pending_loss_reduction",
+            "_current_batch",
             "_accumulation_mode",
             "_accumulation_divisor_local",
             "_accumulation_divisor_total",
@@ -2107,6 +2165,51 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     )
             yield
 
+    def _observe_scalar_step(self) -> bool:
+        # A user step may call backward with only the reduced scalar. Capture
+        # the true operands before broadcasting or filtering is erased.
+        return type(self).train_step is not TorchRunner.train_step
+
+    @contextmanager
+    def _loss_batch(self, data: Any) -> Iterator[LossBatch]:
+        """Scope a single reduction to a direct step or its enclosing training loop."""
+        if self._current_batch is not None:
+            yield self._current_batch
+            return
+        weight = self._get_loss_normalizer(data)
+        if weight is not None and (weight < 0 or not math.isfinite(weight)):
+            raise ValueError("loss normalizer must be finite and nonnegative")
+        target = None
+        if isinstance(data, Mapping):
+            target = data.get("target")
+        elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)) and len(data) > 1:
+            target = data[1]
+        batch = LossBatch(weight, target=target)
+        self._current_batch = batch
+        try:
+            if isinstance(self.criterion, nn.Module) and (
+                self.criterion._forward_pre_hooks or self._observe_scalar_step()
+            ):
+                with self.criterion.register_forward_pre_hook(batch.observe, with_kwargs=True):
+                    yield batch
+            else:
+                yield batch
+        finally:
+            self._current_batch = None
+
+    @contextmanager
+    def _train_batch(self, data: Any) -> Iterator[Any]:
+        with self._loss_batch(data), self.train_context():
+            yield self.to_device(data)
+
+    @staticmethod
+    def _split_batch(data: Any) -> tuple[Any, Any]:
+        if isinstance(data, Mapping):
+            return data["input"], data.get("target")
+        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
+            return data[0], data[1] if len(data) > 1 else None
+        return data, None
+
     def train_step(self, data: Any) -> tuple[Any, torch.Tensor | None]:
         """
         Run one training micro-step.
@@ -2118,8 +2221,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         caller seeds the loop's accumulation state before each invocation; this
         method consumes that state through `backward()` and `step()`.
 
-        **Precondition:** `self.model`, `self.optimizer`, and `self.criterion`
-        are bound; `self.mode == RunnerMode.train`.
+        **Precondition:** The runner has a model, optimizer, and either a
+        criterion or a custom `compute_loss`. The mode is `RunnerMode.train`.
 
         Args:
             data: One micro-batch. The default unpacks `data["input"]` /
@@ -2130,13 +2233,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         Returns:
             `(pred, loss)`. `pred` is the model output (used by `metrics.update`).
             `loss` is the scalar loss returned to the caller for reduced logging.
-            The default raises when `criterion` is missing or returns `None`;
-            overrides may return `(pred, None)` to signal no loss available, in
+            The default raises when `compute_loss` returns `None`.
+            Overrides may return `(pred, None)` to signal no loss available, in
             which case the caller skips loss bookkeeping.
 
         Raises:
-            ValueError: `self.model` is not initialized, or `criterion` is missing
-                or returned `None`.
+            ValueError: The model is missing or `compute_loss` returned `None`.
 
         **Side effects:** moves `data` to `self.device`, runs forward under
         `train_context()` (autocast + optional DDP no-sync), updates
@@ -2158,90 +2260,129 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         - `ParallelRunner` overrides this method when a pipeline schedule is
           set; the schedule owns micro-batching and loss reduction.
         """
-        data = self.to_device(data)
-        with self.train_context():
-            if isinstance(data, Mapping):
-                inputs = data["input"]
-                target = data.get("target")
-            elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-                inputs = data[0]
-                target = data[1] if len(data) > 1 else None
-            else:
-                inputs = data
-                target = None
-
+        with self._train_batch(data) as data:
+            inputs, target = self._split_batch(data)
             if self.model is None:
                 raise ValueError("cannot run train_step: model is not initialized")
             pred = self.model(**inputs) if isinstance(inputs, Mapping) else self.model(inputs)
-            loss = self._compute_loss(pred, target)
-            if loss is None:
+            terms = self.compute_loss(pred, target)
+            if terms is None:
                 raise ValueError("cannot run train_step: criterion did not produce a loss")
-            skipped = self.backward(loss)
+            if not terms.numerator.requires_grad and self._current_batch is not None:
+                self._current_batch.prediction = pred
+            skipped = self.backward(terms)
             if not skipped and self.metrics is not None and pred is not None and target is not None:
                 self.metrics.update(pred, target)
             self.step()
-        return pred, loss.detach().new_zeros(()) if skipped else loss
+            assert self._current_batch is not None and self._current_batch.result is not None
+            report = self._current_batch.result
+        return pred, report.numerator.new_zeros(()) if skipped else report.value()
 
-    def backward(self, loss: torch.Tensor) -> bool:
+    def backward(self, loss: torch.Tensor | Loss) -> bool:
         """Backpropagate one loss, or a synchronized zero when any replica is non-finite.
 
         Returns:
             Whether this micro-batch was replaced with zero.
         """
 
-        zero_weight = self._pending_loss_normalizer == 0
-        globally_nonfinite = False
+        batch = self._current_batch
+        if not isinstance(loss, Loss):
+            pred = batch.prediction if batch is not None else None
+            target = batch.target if batch is not None else None
+            loss = as_loss(loss, self.criterion, pred, target)
+        terms, _ = self._resolve_loss(loss)
+        active, denom = bool(terms.active), terms.denominator
+        loss = terms.numerator
         fault_tolerant = self.fault_tolerance is not None and self.fault_tolerance.enabled
-        nonfinite = False
-        if self.skip_nonfinite_loss or fault_tolerant:
-            # Every rank votes, including an empty rank whose criterion may
-            # legitimately be undefined. Zero weight makes that vote finite.
-            nonfinite = not zero_weight and not bool(torch.isfinite(loss.detach()).all().item())
-        if self.skip_nonfinite_loss:
-            globally_nonfinite = self._sync_optimizer_skip_decision(nonfinite)
-        if fault_tolerant and self.fault_tolerance is not None and (nonfinite or globally_nonfinite):
-            self.fault_tolerance.record_nonfinite_loss()
-        if zero_weight or globally_nonfinite:
-            self._backward_zero_vjp(loss, preserve_missing=globally_nonfinite)
-            return True
-        self._backward(loss)
-        return False
-
-    def _backward_zero_vjp(self, loss: torch.Tensor, *, preserve_missing: bool = False) -> None:
-        # Replace only this contribution before AccumulateGrad and distributed
-        # reducers see it. Prior window gradients then synchronize normally.
-        parameters = [parameter for parameter in self.iter_optimizer_parameters() if parameter.requires_grad]
-        presence = None
-        if preserve_missing:
-            presence = torch.tensor(
-                [float(parameter.grad is not None) for parameter in parameters], device=self.all_reduce_device()
+        nonfinite = (self.skip_nonfinite_loss or fault_tolerant) and active and not bool(torch.isfinite(loss).all())
+        rejected = self.skip_nonfinite_loss and nonfinite
+        empty_rank = not active
+        unit = max(1.0, float(denom or 0))
+        mode = None
+        sync = not self._should_train_no_sync() and self._loss_normalizer_sync_divisor() > 1
+        if isinstance(self.model, nn.parallel.DistributedDataParallel) and (sync or self.skip_nonfinite_loss):
+            # All replicas need the same VJP scale and reduction before DDP
+            # reduces gradients, even when a rank has no valid samples and
+            # supplies no local denominator. Inside no_sync, ranks keep local
+            # units until the window's last micro-batch agrees on the largest.
+            window = self._accumulation_mode
+            vote = torch.tensor(
+                [
+                    (active and denom is None) or window == "sum",
+                    (active and denom is not None) or window == "weighted",
+                    empty_rank,
+                    rejected,
+                    max(unit, self._accumulation_unit),
+                ],
+                device=self.all_reduce_device(),
+                dtype=torch.float64,
             )
-            if not self._should_train_no_sync():
-                self.all_reduce(presence, op=dist.ReduceOp.MAX)
-        handles = [parameter.register_hook(torch.zeros_like) for parameter in parameters]
-        zero = loss.detach().new_zeros((), requires_grad=True)
-        if loss.requires_grad:
-            zero = zero + torch.where(torch.isfinite(loss), loss, torch.zeros_like(loss)).sum() * 0
-        else:
-            for parameter in parameters:
-                zero = zero + parameter.reshape(-1)[:1].real.nan_to_num().sum() * 0
+            self.all_reduce(vote, op=dist.ReduceOp.MAX)
+            summed, weighted, empty_rank, rejected, unit = vote.tolist()
+            if summed and weighted:
+                raise ValueError("loss reduction differs across active replicas")
+            if summed or weighted:
+                mode = "sum" if summed else "weighted"
+                if not active:
+                    denom = None if summed else 0.0
+        elif self.skip_nonfinite_loss:
+            rejected = self._sync_optimizer_skip_decision(nonfinite)
+        if fault_tolerant and self.fault_tolerance is not None and (nonfinite or rejected):
+            self.fault_tolerance.record_nonfinite_loss()
+        self._record_loss_weight(denom, active=active, mode=mode, unit=unit)
+        discard = not active or bool(rejected)
+        if discard and batch is not None:
+            batch.result = Loss(loss.detach().new_zeros(()), denom, active)
+        if self._accumulation_unit != 1:
+            loss = loss / self._accumulation_unit
+        if sync and (empty_rank or rejected):
+            self._sync_partial_backward(loss, discard)
+        elif not discard:
+            self._backward(loss)
+        elif self.grad_scaler is not None:
+            self.grad_scaler.scale(loss.detach().new_zeros(()))
+        return discard
+
+    def _sync_partial_backward(self, loss: torch.Tensor, discard: bool) -> None:
+        """Complete the reducer's pending backward without inventing used parameters."""
+        params = [p for p in self.iter_optimizer_parameters() if p.requires_grad]
+        used = [p.grad is not None for p in params]
+
+        def record(index, grad):
+            if discard:
+                return torch.zeros_like(grad)
+            used[index] = True
+            return grad
+
+        handles = [p.register_hook(partial(record, i)) for i, p in enumerate(params)]
         try:
-            self._backward(zero)
+            if discard:
+                # Use the actual forward graph, including for a detached empty
+                # objective. DDP may have marked unrelated branches ready.
+                if not loss.requires_grad and self._current_batch is not None:
+                    leaves = torch.utils._pytree.tree_leaves(self._current_batch.prediction)
+                    outputs = [t for t in leaves if isinstance(t, torch.Tensor) and t.requires_grad]
+                    if not outputs:
+                        raise ValueError("Distributed backward needs a connected prediction on inactive ranks.")
+                    loss = sum(t.real.nan_to_num().sum() for t in outputs)
+                loss = loss.real.nan_to_num().sum() * 0
+            self._backward(loss)
         finally:
             for handle in handles:
                 handle.remove()
-        if presence is not None:
-            for parameter, existed in zip(parameters, presence.tolist()):
-                if not existed:
-                    parameter.grad = None
+        presence = torch.tensor(used, device=self.all_reduce_device(), dtype=torch.int32)
+        self.all_reduce(presence, op=dist.ReduceOp.MAX)
+        for parameter, present in zip(params, presence.tolist()):
+            if not present:
+                parameter.grad = None
 
     def _backward(self, loss: torch.Tensor) -> None:
         """
         Execute the backend backward pass on one micro-step loss.
 
         **Called when:** the default `train_step` has produced a loss tensor.
-        The method receives the raw micro-step loss; accumulation scaling and
-        loss-normalizer weighting are applied before `Tensor.backward()`.
+        The method receives an additive numerator. Gradients are normalized
+        once at the end of the accumulation window.
 
         Args:
             loss: The loss tensor for this micro-step.
@@ -2258,11 +2399,10 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         - `DeepSpeedRunner` overrides this hook to call the DeepSpeed engine's
           backward method.
         """
-        scaled_loss = self._scaled_loss_for_backward(loss)
         if self.grad_scaler is not None:
-            self.grad_scaler.scale(scaled_loss).backward()
+            self.grad_scaler.scale(loss).backward()
             return
-        scaled_loss.backward()
+        loss.backward()
 
     def step(self) -> None:
         """
@@ -2340,7 +2480,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         grad_scale = self._gradient_scale_for_step()
         if grad_scale is not None:
             self._scale_optimizer_gradients(grad_scale)
-        empty_window = self._accumulation_is_empty()
+        # Record the global decision before the accumulation state is reset.
+        self._last_window_empty = self._accumulation_is_empty()
         max_grad_value = self.max_grad_value
         max_grad_norm = self.max_grad_norm
         skip_nonfinite_grad = self.skip_nonfinite_grad
@@ -2349,9 +2490,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if skip_nonfinite_grad or self.grad_scaler is not None or fault_tolerant:
             has_nonfinite_grad = self._optimizer_has_nonfinite_grad()
             has_nonfinite_grad = self._sync_optimizer_skip_decision(has_nonfinite_grad)
-        commit = not has_nonfinite_grad and not empty_window
+        commit = not has_nonfinite_grad and not self._last_window_empty
         if fault_tolerant and self.fault_tolerance is not None:
-            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not empty_window
+            commit = self.fault_tolerance.should_commit(nonfinite=has_nonfinite_grad) and not self._last_window_empty
         if not commit:
             self._zero_optimizer_grad()
             self._update_grad_scaler(overflow=has_nonfinite_grad, committed=False)
@@ -2727,18 +2868,13 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         for iteration, data, will_flush in self._iter_train_batches(loader):
             self.supervisor.maybe_handle_termination_signal()
             step_before = self.train_state.global_step
-            loss_n = self._get_loss_normalizer(data)
-            self._pending_loss_normalizer = loss_n
-            self._pending_loss_reduction = self._get_loss_reduction(data)
             self._train_window_will_flush = will_flush
             try:
-                _, loss = self.train_step(data)
+                with self._loss_batch(data) as batch:
+                    _, loss = self.train_step(data)
             finally:
                 self._train_window_will_flush = False
-                self._pending_loss_normalizer = None
-                self._pending_loss_reduction = None
-
-            loss = self._loss_for_reporting(loss, loss_n, data)
+            loss, loss_n = self._reported_loss(batch, loss, data)
             self._train_checkpoint_ready = will_flush
             self.supervisor.mark_heartbeat_progress()
             self.supervisor.maybe_handle_termination_signal()
@@ -2878,6 +3014,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     self.optimizer.zero_grad()
                 checkpoint_cadence = self.checkpoint_interval
                 batch_iteration = -1
+                empty_passes = 0
 
                 while self.train_state.global_step < target_global_step:
                     self.supervisor.maybe_handle_termination_signal()
@@ -2907,18 +3044,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                         break
                     batch: tuple[int, Any, bool] | None = None
                     iterator = step_mode_iterators[split]
-                    recreated = 0
                     while True:
                         if iterator is None:
-                            # A restored cursor can already be at the end of
-                            # its pass before this process creates an iterator.
-                            # Allow that pass to finish, then try one fresh pass.
-                            if recreated >= 2:
-                                break
                             self._set_loader_epoch(loader, step_mode_sampler_epochs[split])
                             iterator = self._iter_train_batches(loader)
                             step_mode_iterators[split] = iterator
-                            recreated += 1
                         try:
                             batch = next(iterator)
                             break
@@ -2926,24 +3056,24 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                             iterator = None
                             step_mode_iterators[split] = None
                             step_mode_sampler_epochs[split] += 1
+                            # A restored cursor can be at the tail of a pass. Try one
+                            # fresh pass before yielding a weightless split to the next.
+                            empty_passes += 1
+                            if empty_passes >= 2:
+                                break
                     if batch is None:
                         break
                     _, data, will_flush = batch
                     batch_iteration += 1
                     self.supervisor.maybe_handle_termination_signal()
                     step_before = self.train_state.global_step
-                    loss_n = self._get_loss_normalizer(data)
-                    self._pending_loss_normalizer = loss_n
-                    self._pending_loss_reduction = self._get_loss_reduction(data)
                     self._train_window_will_flush = will_flush
                     try:
-                        _, loss = self.train_step(data)
+                        with self._loss_batch(data) as loss_batch:
+                            _, loss = self.train_step(data)
                     finally:
                         self._train_window_will_flush = False
-                        self._pending_loss_normalizer = None
-                        self._pending_loss_reduction = None
-
-                    loss = self._loss_for_reporting(loss, loss_n, data)
+                    loss, loss_n = self._reported_loss(loss_batch, loss, data)
                     self._train_checkpoint_ready = will_flush
                     self.supervisor.mark_heartbeat_progress()
                     self.supervisor.maybe_handle_termination_signal()
@@ -2955,6 +3085,9 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     telemetry.observe(iteration=batch_iteration, data=data, current_time=current_time)
 
                     step_after = self.train_state.global_step
+                    # A nonempty window can still be rejected by AMP or TorchFT.
+                    if will_flush and not self._last_window_empty:
+                        empty_passes = 0
                     evaluated = step_after > step_before and self._maybe_evaluate_during_training(evaluate_splits)
                     if (
                         not evaluated
@@ -3078,24 +3211,16 @@ class TorchRunner(Fp8Mixin, BaseRunner):
           reduction.
         """
         data = self.to_device(data)
-        if isinstance(data, Mapping):
-            inputs = data["input"]
-            target = data.get("target")
-        elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            inputs = data[0]
-            target = data[1] if len(data) > 1 else None
-        else:
-            inputs = data
-            target = None
-
+        inputs, target = self._split_batch(data)
         if self.model is None and self.ema is None:
             raise ValueError("cannot run evaluate_step: model is not initialized")
         model = self.ema or self.model
-        with self.infer_context():
+        with self._loss_batch(data) as batch, self.infer_context():
             pred = model(**inputs) if isinstance(inputs, Mapping) else model(inputs)
-            loss = self._compute_loss(pred, target)
+            terms = self.compute_loss(pred, target)
+            loss = self._resolve_loss(terms)[0].value() if terms is not None else None
 
-        if self.metrics is not None and pred is not None and target is not None:
+        if batch.weight != 0 and self.metrics is not None and pred is not None and target is not None:
             self.metrics.update(pred, target)
 
         return pred, loss
@@ -3133,6 +3258,26 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             display_epoch -= 1
         print(self.format_epoch_result(result, epochs=display_epoch))
         return result
+
+    def _evaluate_batch(self, data: Any):
+        """A worker may return the padding batch early or after a cursor restore."""
+        padding = isinstance(data, _PaddingBatch)
+        metrics = self.metrics
+        if padding:
+            data = data.data
+            self._evaluation_padding = True
+            self.metrics = None
+        try:
+            with self._loss_batch(data) as batch:
+                pred, loss = self.evaluate_step(data)
+            loss, loss_n = self._reported_loss(batch, loss, data, pred)
+        finally:
+            if padding:
+                self._evaluation_padding = False
+                self.metrics = metrics
+        if padding and loss is not None:
+            return torch.zeros_like(loss), 0.0
+        return loss, loss_n
 
     @torch.inference_mode()
     def evaluate_epoch(self, split: str = "val") -> RoundDict:
@@ -3172,11 +3317,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         for iteration, data in enumerate(loader):
             consumed = iteration + 1
             self.supervisor.maybe_handle_termination_signal()
-            loss_n = self._get_loss_normalizer(data)
-            if loss_n is not None and loss_n < 0:
-                loss_n = None
-            _, loss = self.evaluate_step(data)
-            loss = self._loss_for_reporting(loss, loss_n, data)
+            loss, loss_n = self._evaluate_batch(data)
             self.supervisor.mark_heartbeat_progress()
             self.supervisor.maybe_handle_termination_signal()
             current_time = self.loop_time()
@@ -3273,11 +3414,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         for iteration, data in enumerate(batches):
             consumed = iteration + 1
             self.supervisor.maybe_handle_termination_signal()
-            loss_n = self._get_loss_normalizer(data)
-            if loss_n is not None and loss_n < 0:
-                loss_n = None
-            _, loss = self.evaluate_step(data)
-            loss = self._loss_for_reporting(loss, loss_n, data)
+            loss, loss_n = self._evaluate_batch(data)
             self.supervisor.mark_heartbeat_progress()
             self.supervisor.maybe_handle_termination_signal()
             current_time = self.loop_time()
@@ -3350,13 +3487,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
           activations through pipeline communication.
         """
         data = self.to_device(data)
-        if isinstance(data, Mapping):
-            inputs = data["input"]
-        elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            inputs = data[0]
-        else:
-            inputs = data
-
+        inputs, _ = self._split_batch(data)
         if self.model is None and self.ema is None:
             raise ValueError("cannot run infer_step: model is not initialized")
         model = self.ema or self.model
@@ -3458,7 +3589,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     def _iter_infer_batches(self, loader: Any, *, steps: int | None, split: str) -> Iterator[list[float]]:
         batches = loader if steps is None else islice(loader, steps)
         for iteration, data in enumerate(batches):
-            values = self.infer_step(data)
+            values = self.infer_step(data.data if isinstance(data, _PaddingBatch) else data)
             self.supervisor.mark_heartbeat_progress()
             yield values
             self.supervisor.maybe_collect_garbage(iteration + 1, scope=f"infer:{split}")

@@ -73,6 +73,9 @@ def _distributed_average_meter_zero_count_worker(rank: int, world_size: int):
 
         assert isnan(meter.batch())
         assert isnan(meter.average())
+        meter.update_total(1.0, n=rank * 0.5)
+        assert meter.batch() == pytest.approx(4.0)
+        assert meter.average() == pytest.approx(4.0)
 
 
 def _distributed_average_meter_empty_vector_worker(rank: int, world_size: int):
@@ -230,6 +233,22 @@ class TestAverageMeter:
 
 
 class TestAverageMeters:
+    def test_restore_local_statistics(self):
+        meters = AverageMeters()
+        meters.loss.update_total(1.0, n=0)
+        meters.vector.update(torch.tensor([1.0, 3.0]), n=2)
+        state = meters.state_dict()
+        meters.vector.update(torch.zeros(2))
+
+        restored = AverageMeters()
+        restored.load_state_dict(state)
+        restored.loss.update_total(2.0, n=0.5)
+        assert restored.loss.val == pytest.approx(4.0)
+        assert restored.loss.avg == pytest.approx(6.0)
+        assert_close(restored.vector.val, torch.tensor([1.0, 3.0], dtype=torch.float64))
+        restored.vector.update(torch.ones(2))
+        assert_close(restored.vector.avg, torch.tensor([1.0, 7 / 3], dtype=torch.float64))
+
     def test_update_accepts_mapping_values(self):
         meters = AverageMeters()
         payload = {"loss": torch.tensor(0.5)}

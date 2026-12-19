@@ -46,6 +46,7 @@ from .base_runner import BaseRunner
 from .config import RunnerConfig
 from .deepspeed_runner import DeepSpeedRunner
 from .graph_runner import GraphRunner
+from .loss import Loss
 from .mixins import Fp8Mixin
 from .parallel_runner import ParallelRunner
 from .runner import Runner
@@ -60,6 +61,7 @@ __all__ = [
     "BaseRunner",
     "TorchRunner",
     "GraphRunner",
+    "Loss",
     "DeepSpeedRunner",
     "Fp8Mixin",
     "ParallelRunner",
