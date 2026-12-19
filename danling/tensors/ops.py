@@ -2772,9 +2772,14 @@ def _packed_normalize(input: NestedTensor, normalized_shape: tuple[int, ...], ru
     identity case is the common one and takes no copy at all.
     """
     axes = _packed_normalize_axes(input, normalized_shape)
-    if axes is None:
-        return None
     values = input.values()
+    if axes is None:
+        if _batch_size(input) == 0 and input._permutation:
+            # An empty slice retains the logical tail even when it was packed
+            # into axis zero. Restore it for native validation and affine VJPs.
+            dense = values.reshape(0, *input._max_physical_dims())
+            return input._packed_like_unchecked(run(dense).reshape_as(values))
+        return None
     target = tuple(range(values.dim() - len(axes), values.dim()))
     if axes == target:
         return input._packed_like_unchecked(run(values))
@@ -2873,9 +2878,33 @@ def _empty_spatial(input: NestedTensor, fn: Callable, *args, **kwargs):
     from .aten_functions import _packed_with_shape
 
     shape = input._max_physical_dims()
-    if fn in (F.conv1d, F.conv_transpose1d, F.avg_pool1d, F.max_pool1d, F.max_pool1d_with_indices):
+    if fn in (F.interpolate, F.channel_shuffle, F.pixel_shuffle, F.pixel_unshuffle):
+        rank = len(shape) - 1
+    elif fn in (
+        F.conv1d,
+        F.conv_transpose1d,
+        F.avg_pool1d,
+        F.max_pool1d,
+        F.max_pool1d_with_indices,
+        F.adaptive_avg_pool1d,
+        F.adaptive_max_pool1d,
+        F.adaptive_max_pool1d_with_indices,
+        F.lp_pool1d,
+        F.max_unpool1d,
+    ):
         rank = 1
-    elif fn in (F.conv2d, F.conv_transpose2d, F.avg_pool2d, F.max_pool2d, F.max_pool2d_with_indices):
+    elif fn in (
+        F.conv2d,
+        F.conv_transpose2d,
+        F.avg_pool2d,
+        F.max_pool2d,
+        F.max_pool2d_with_indices,
+        F.adaptive_avg_pool2d,
+        F.adaptive_max_pool2d,
+        F.adaptive_max_pool2d_with_indices,
+        F.lp_pool2d,
+        F.max_unpool2d,
+    ):
         rank = 2
     else:
         rank = 3
@@ -2896,6 +2925,13 @@ def _empty_spatial(input: NestedTensor, fn: Callable, *args, **kwargs):
             element_shapes=(),
         )
 
+    if fn in (F.pixel_shuffle, F.pixel_unshuffle):
+        # Pixel rearrangement preserves the element count. Infer the geometry
+        # on one meta sample, then reshape the connected empty storage.
+        sample = fn(dense.new_empty(shape, device="meta"), *args, **kwargs)
+        return rebuild(dense.reshape(0, *sample.shape).clone())
+    if fn in (F.max_unpool1d, F.max_unpool2d, F.max_unpool3d):
+        args = (args[0].reshape_as(dense), *args[1:])
     result = fn(dense, *args, **kwargs)
     return tuple(rebuild(item) for item in result) if isinstance(result, tuple) else rebuild(result)
 

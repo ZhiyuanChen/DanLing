@@ -1178,6 +1178,30 @@ class TestEmbeddingOps:
 
 class TestFractionalMaxPool:
 
+    @pytest.mark.parametrize("rank", [2, 3])
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_batch_windows(self, device, rank, shared):
+        pool = F.fractional_max_pool2d if rank == 2 else F.fractional_max_pool3d
+        parts = [
+            torch.arange(c * n**rank, device=device, dtype=torch.float32).reshape(c, *((n,) * rank)).requires_grad_()
+            for c, n in ((1, 8), (2, 10))
+        ]
+        windows = torch.tensor([0.1, 0.9], device=device).view(2, 1, 1).expand(2, 2, rank).contiguous()
+        if shared:
+            windows = windows[:1]
+        output, indices = pool(NT(parts), 2, output_size=4, return_indices=True, _random_samples=windows)
+        references = [
+            pool(part, 2, output_size=4, return_indices=True, _random_samples=row[:, : part.size(0)])
+            for part, row in zip(parts, windows.expand(2, -1, -1).split(1))
+        ]
+        expected, positions = zip(*references)
+        torch.testing.assert_close(output.unbind(), expected)
+        torch.testing.assert_close(indices.unbind(), positions)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), parts),
+            torch.autograd.grad(sum(value.sum() for value in expected), parts),
+        )
+
     def test_fractional_max_pool2d(self, device, float_dtype):
         x = NT(
             [
@@ -2806,6 +2830,44 @@ class TestBatchNorm:
 
 
 class TestNormalizationOps:
+
+    @pytest.mark.parametrize("operation,args", [(F.group_norm, (2,)), (F.instance_norm, ())])
+    def test_empty_batch(self, device, operation, args):
+        parts = [torch.randn(4, n, device=device, requires_grad=True) for n in (2, 5)]
+        source = NT(parts, batch_first=False)[:, :0]
+        weight, bias = (torch.randn(4, device=device, requires_grad=True) for _ in range(2))
+        actual = operation(source, *args, weight=weight, bias=bias)
+        torch.testing.assert_close(actual.tensor, source.tensor)
+        leaves = [*parts, weight, bias]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.values().sum(), leaves), tuple(torch.zeros_like(t) for t in leaves)
+        )
+
+    def test_singleton_groups(self, device):
+        x = torch.randn(2, 4, 1, device=device, dtype=torch.double, requires_grad=True)
+        weight, bias = (torch.randn(4, device=device, dtype=x.dtype, requires_grad=True) for _ in range(2))
+        actual = F.group_norm(NT(x.unbind()), 4, weight, bias)
+        expected = F.group_norm(x, 4, weight, bias)
+        torch.testing.assert_close(actual.unbind(), expected.unbind())
+        leaves = [x, weight, bias]
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.values().sum(), leaves), torch.autograd.grad(expected.sum(), leaves)
+        )
+        with pytest.raises(ValueError, match="more than 1 value"):
+            F.group_norm(NT(x[:1].unbind()), 4)
+
+    @pytest.mark.parametrize("lengths", [(0, 0), (0, 3, 3)])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_empty_instance_statistics(self, device, lengths, dtype):
+        parts = [torch.randn(2, n, device=device, dtype=dtype) for n in lengths]
+        running = [torch.randn(2, device=device), torch.rand(2, device=device)]
+        expected = [t.clone() for t in running]
+        actual = F.instance_norm(NT(parts), *running, momentum=0.3)
+        observed = [t for t in parts if t.numel()]
+        if observed:
+            reference = F.instance_norm(torch.stack(observed), *expected, momentum=0.3)
+            torch.testing.assert_close(actual.unbind()[1:], reference.unbind())
+        torch.testing.assert_close(running, expected)
 
     def test_group_norm(self, device, float_dtype):
         nt = nested_rand([(3, 4), (2, 4)], device, float_dtype)

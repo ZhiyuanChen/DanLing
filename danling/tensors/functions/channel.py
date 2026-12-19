@@ -27,7 +27,14 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..aten_functions import _is_fake_tensor
-from ..ops import _batch_size, _check_execution_guard, _ExecutionGuardKind, _is_compiling, _static_channels_match
+from ..ops import (
+    _batch_size,
+    _check_execution_guard,
+    _empty_spatial,
+    _ExecutionGuardKind,
+    _is_compiling,
+    _static_channels_match,
+)
 
 if TYPE_CHECKING:
     from ..nested_tensor import NestedTensor
@@ -47,6 +54,8 @@ except Exception:  # pragma: no cover - optional dependency/runtime
 
 def channel_shuffle(input, groups: int, *, _fn=None):
     r"""Shuffle physical channel axis 0, treating each element as one batch sample."""
+    if _batch_size(input) == 0 and input._permutation:
+        return _empty_spatial(input, F.channel_shuffle, groups)
     output = _channel_shuffle_uniform(input, groups)
     if output is not None:
         return output
@@ -137,6 +146,8 @@ def _per_element(input: NestedTensor, fn, *args, **kwargs) -> NestedTensor:
     _check_execution_guard(_ExecutionGuardKind.STORAGE_MAP, f"{fn.__name__}_per_element")
     cls = type(input)
     if _batch_size(input) == 0:
+        if input._permutation:
+            return _empty_spatial(input, fn, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))
     with torch._C.DisableTorchFunctionSubclass():
         return cls([fn(t, *args, **kwargs) for t in input._storage], **input._meta())

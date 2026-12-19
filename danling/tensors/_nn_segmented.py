@@ -165,9 +165,19 @@ def _segmented_fractional_max_pool_impl(
     splits = offsets.tolist()
     width = math.prod(values.shape[1:])
     outputs, indices, source_indices = [], [], []
-    for start, end, shape, output_shape in zip(splits[:-1], splits[1:], shapes.tolist(), output_shapes.tolist()):
+    # For [C, *spatial] elements the outer batch owns the random windows.
+    # An element with its own batch keeps the native [N, C, rank] argument.
+    sample_shapes = shapes.tolist()
+    windows = None
+    if random_samples is not None and random_samples.ndim == 3 and len(permutation) == spatial_rank + 1:
+        if sample_shapes and random_samples.size(1) != max(shape[0] for shape in sample_shapes):
+            raise RuntimeError("fractional_max_pool requires one random window per channel")
+        windows = random_samples[: len(sample_shapes)].expand(len(sample_shapes), -1, -1)
+    rows = zip(splits[:-1], splits[1:], sample_shapes, output_shapes.tolist())
+    for i, (start, end, shape, output_shape) in enumerate(rows):
         sample = _unpack_sample(values[start:end], shape, permutation)
-        output, index = pool(sample, kernel, output_size=output_shape[-spatial_rank:], _random_samples=random_samples)
+        row = windows[i : i + 1, : shape[0]] if windows is not None else random_samples
+        output, index = pool(sample, kernel, output_size=output_shape[-spatial_rank:], _random_samples=row)
         spatial_size = math.prod(shape[-spatial_rank:])
         planes = math.prod(shape[:-spatial_rank])
         plane = torch.arange(planes, device=values.device).reshape(*shape[:-spatial_rank], *([1] * spatial_rank))

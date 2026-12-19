@@ -2855,7 +2855,21 @@ def group_norm(
         >>> torch.allclose(out, ref)
         True
     """
-    return _map_storage_serial(input, lambda t: F.group_norm(t.unsqueeze(0), num_groups, weight, bias, eps).squeeze(0))
+    batch = _batch_size(input)
+    if batch == 0 and input._permutation:
+        dense = input.values().reshape(0, *input._max_physical_dims())
+        output = F.group_norm(dense, num_groups, weight, bias, eps)
+        return input._packed_like_unchecked(output.reshape_as(input.values()))
+
+    def normalize_sample(t):
+        # F.group_norm checks the number of values across the entire batch.
+        # Splitting it into samples must not reject a valid singleton group.
+        if batch > 1 and t.numel() == num_groups:
+            output = torch.group_norm(t.unsqueeze(0), num_groups, weight, bias, eps, torch.backends.cudnn.enabled)
+            return output.squeeze(0)
+        return F.group_norm(t.unsqueeze(0), num_groups, weight, bias, eps).squeeze(0)
+
+    return _map_storage_serial(input, normalize_sample)
 
 
 @NestedTensorFuncRegistry.implement(F.instance_norm)
@@ -2899,31 +2913,40 @@ def instance_norm(
         >>> torch.allclose(out, ref)
         True
     """
-    update_stats = use_input_stats and (running_mean is not None or running_var is not None) and _batch_size(input) > 0
-    result = _map_storage_serial(
-        input,
-        lambda t: F.instance_norm(
-            t.unsqueeze(0),
-            None if update_stats else running_mean,
-            None if update_stats else running_var,
-            weight,
-            bias,
-            use_input_stats,
-            momentum,
-            eps,
-        ).squeeze(0),
-    )
-    if update_stats:
-        with torch.no_grad():
-            elements = input._storage
-            if running_mean is not None:
-                means = torch.stack([t.to(running_mean.dtype).flatten(1).mean(1) for t in elements]).mean(0)
-                running_mean.lerp_(means, momentum)
-            if running_var is not None:
-                variances = torch.stack(
-                    [t.to(running_var.dtype).flatten(1).var(1, unbiased=True) for t in elements]
-                ).mean(0)
-                running_var.lerp_(variances, momentum)
+    means: list[Tensor] = []
+    variances: list[Tensor] = []
+
+    def sample_state(t, running, updates):
+        # Each instance updates a copy of the same initial state. Only
+        # instances containing observations contribute to the batch average.
+        if not use_input_stats or running is None:
+            return running
+        if not t.numel():
+            return None
+        state = running.clone()
+        updates.append(state)
+        return state
+
+    def normalize_sample(t):
+        mean = sample_state(t, running_mean, means)
+        var = sample_state(t, running_var, variances)
+        return F.instance_norm(t.unsqueeze(0), mean, var, weight, bias, use_input_stats, momentum, eps).squeeze(0)
+
+    if _batch_size(input) == 0 and input._permutation:
+        # Native instance_norm supports zero spatial extent but cannot select
+        # the first sample of an empty batch. Keep the affine gradient edges.
+        empty = input.values().reshape(input._max_physical_dims()[0], 0)
+        return input._packed_like_unchecked(normalize_sample(empty).reshape_as(input.values()))
+
+    result = _map_storage_serial(input, normalize_sample)
+    # Native instance_norm averages in the affine weight's dtype, or the
+    # input dtype without affine weights, before writing back to the buffers.
+    dtype = weight.dtype if weight is not None else input.dtype
+    with torch.no_grad():
+        if running_mean is not None and means:
+            running_mean.copy_(torch.stack(means).mean(0, dtype=dtype))
+        if running_var is not None and variances:
+            running_var.copy_(torch.stack(variances).mean(0, dtype=dtype))
     return result
 
 
@@ -3565,7 +3588,7 @@ def _per_element_handler(input, *args, _fn=None, **kwargs):
     _per_element_unsupported(input, getattr(_fn, "__name__", "per-element operator"))
     cls = type(input)
     if _batch_size(input) == 0:
-        if input._permutation and _fn in (F.conv3d, F.conv_transpose3d):
+        if input._permutation and _fn not in (F.fold, F.unfold):
             return _empty_spatial(input, _fn, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))
     elements = input._storage
@@ -3619,6 +3642,8 @@ def _interpolate_packed_static_spatial(input, *args, _fn=None, **kwargs):
 def _interpolate_handler(input, *args, _fn=None, **kwargs):
     cls = type(input)
     if _batch_size(input) == 0:
+        if input._permutation:
+            return _empty_spatial(input, _fn, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))
     packed = _interpolate_packed_static_spatial(input, *args, _fn=_fn, **kwargs)
     if packed is not None:
@@ -3809,14 +3834,19 @@ def _make_loss_handler(n_tensor_args):
 
 def _pool_indices_handler(input, *args, _fn=None, **kwargs):
     r"""Handler for pool ops returning (output, indices)."""
-    max_pools = (F.max_pool1d_with_indices, F.max_pool2d_with_indices, F.max_pool3d_with_indices)
-    if _batch_size(input) == 0 and input._permutation and _fn in max_pools:
+    if _batch_size(input) == 0 and input._permutation:
         return _empty_spatial(input, _fn, *args, **kwargs)
     return _map_storage_pair(input, _fn, *args, **kwargs)
 
 
 def _unpool_handler(input, indices, *args, _fn=None, **kwargs):
     r"""Handler for max-unpool ops (binary per-element: input + indices)."""
+    from .nested_tensor import NestedTensor
+
+    if isinstance(input, NestedTensor) and _batch_size(input) == 0 and input._permutation:
+        if isinstance(indices, NestedTensor):
+            indices = indices.values()
+        return _empty_spatial(input, _fn, indices, *args, **kwargs)
     return _apply_pair(input, indices, _fn, *args, **kwargs)
 
 
