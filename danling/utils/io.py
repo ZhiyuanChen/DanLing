@@ -20,7 +20,9 @@
 import json
 import os
 import pickle
+from inspect import signature
 from typing import Any
+from zipfile import ZipFile
 
 import yaml
 from chanfig import FlatDict
@@ -71,6 +73,25 @@ SQL = ("sql",)
 PANDAS_SUPPORTED = sum([JSON, YAML, CSV, PANDAS, PARQUET, PICKLE, H5, EXCEL, XML, SQL], ())
 
 
+def _save_npz(path: str, arrays: tuple, named: dict) -> None:
+    # Older NumPy versions treat allow_pickle as an array name. Their NPY
+    # writer already enforces the option for every dtype that needs pickle.
+    if "allow_pickle" in signature(numpy.savez).parameters or named.pop("allow_pickle", True):
+        with open(path, "wb") as stream:
+            numpy.savez(stream, *arrays, **named)
+        return
+
+    for index, array in enumerate(arrays):
+        key = f"arr_{index}"
+        if key in named:
+            raise ValueError(f"Cannot use un-named variables and keyword {key}")
+        named[key] = array
+    with ZipFile(path, "w") as archive:
+        for key, array in named.items():
+            with archive.open(f"{key}.npy", "w", force_zip64=True) as member:
+                numpy.save(member, array, allow_pickle=False)
+
+
 def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     r"""
     Save an object using the backend selected by its filename extension.
@@ -78,7 +99,7 @@ def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     NumPy suffixes are case-insensitive and write to the exact requested path.
     ``.npy`` and ``.numpy`` use NPY encoding. ``.npz`` uses ``numpy.savez``:
     ``obj`` is stored as ``arr_0``, additional positional arrays as ``arr_1``,
-    ``arr_2``, etc., and keyword arguments follow NumPy's native contract.
+    ``arr_2``, etc. Set ``allow_pickle=False`` to reject arrays requiring pickle.
 
     Args:
         obj: Object accepted by the selected backend.
@@ -98,10 +119,10 @@ def save(obj: Any, file: PathStr, *args: Any, **kwargs: Any) -> File:
     elif extension in NUMPY:
         if not NUMPY_AVAILABLE:
             raise ImportError(f"Trying to save {obj} to {file!r} but numpy is not installed.")
-        with open(path, "wb") as array_file:
-            if extension == "npz":
-                numpy.savez(array_file, obj, *args, **kwargs)
-            else:
+        if extension == "npz":
+            _save_npz(path, (obj, *args), kwargs)
+        else:
+            with open(path, "wb") as array_file:
                 numpy.save(array_file, obj, *args, **kwargs)
     elif extension in PANDAS:
         if not PANDAS_AVAILABLE:
