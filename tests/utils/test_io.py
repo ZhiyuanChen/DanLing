@@ -23,10 +23,23 @@ import numpy as np
 import pytest
 from chanfig import FlatDict
 
-from danling.utils.io import load, save
+from danling.utils.io import is_json_serializable, load, save
 
 
 class TestIO:
+    def test_json_cycle(self):
+        items = []
+        items.append(items)
+        assert not is_json_serializable(items)
+
+    def test_parquet(self, tmp_path, monkeypatch):
+        arrow = pytest.importorskip("pyarrow")
+        monkeypatch.setattr("danling.utils.io.PANDAS_AVAILABLE", False)
+        table = arrow.table({"values": [1, 2]})
+        path = tmp_path / "values.parquet"
+        save(table, path)
+        assert load(path).equals(table)
+
     @pytest.mark.parametrize("extension", ["pt", "npy", "json", "yaml", "pkl"])
     @pytest.mark.parametrize("path_type", ["path", "str", "bytes"])
     def test_roundtrip(self, tmp_path, extension, path_type):
