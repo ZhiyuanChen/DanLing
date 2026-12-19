@@ -26,7 +26,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..ops import _compile_unsupported, _is_compiling, _static_channels_match
+from ..ops import _batch_size, _compile_unsupported, _is_compiling, _static_channels_match
 from ._pooling import (
     _from_pool_values,
     _per_element,
@@ -113,7 +113,7 @@ def max_pool2d(
 
 
 def _can_use_packed_pool2d(input: NestedTensor) -> bool:
-    if len(input) == 0 or triton is None or not input.values().is_cuda:
+    if _batch_size(input) == 0 or triton is None or not input.values().is_cuda:
         return False
     # These kernels accumulate in float32; other dtypes retain native semantics.
     if input.values().dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -155,7 +155,7 @@ def _pool2d_output_meta(
         output_packed_sizes.append(out_h * out_w)
     if not output_shapes:
         return None
-    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long)
+    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long, device="cpu")
 
 
 def _pool2d_tile_counts(output_shapes: tuple[tuple[int, ...], ...], tile_size: int) -> tuple[int, ...]:
@@ -1033,7 +1033,7 @@ def _can_compile_max_pool2d(input, kernel_size, stride, padding, dilation, ceil_
         not values.is_cuda
         or values.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or values.dim() != 2
-        or input._physical_shape.size(0) == 0
+        or _batch_size(input) == 0
         or input._physical_shape.size(1) != 3
         or input._ragged_dims != (1, 2)
         or input._permutation != (1, 2, 0)

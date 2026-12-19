@@ -28,6 +28,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ..ops import (
+    _batch_size,
     _check_execution_guard,
     _empty_spatial,
     _ExecutionGuardKind,
@@ -43,7 +44,7 @@ def _per_element(input: NestedTensor, fn: Callable, *args, **kwargs) -> NestedTe
     _check_execution_guard(_ExecutionGuardKind.STORAGE_MAP, f"{fn.__name__}_per_element")
     _per_element_unsupported(input, fn.__name__)
     cls = type(input)
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         if input._permutation:
             return _empty_spatial(input, fn, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))

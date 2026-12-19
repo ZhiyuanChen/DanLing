@@ -27,6 +27,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from ..ops import _batch_size
 from ._convolution import (
     _autocast_convolution_tensors,
     _can_use_spatial_tile_convolution,
@@ -74,7 +75,7 @@ def conv_transpose1d(
     *,
     _fn=None,
 ):
-    if len(input) != 0:
+    if _batch_size(input) != 0:
         channel_dim = _packed_pointwise_conv_transpose_channel_dim(
             input,
             weight,
@@ -147,7 +148,7 @@ def _conv_transpose1d_output_meta(
     if not output_shapes:
         return None
 
-    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long)
+    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long, device="cpu")
 
 
 def _conv_transpose1d_spatial_tiles(

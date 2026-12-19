@@ -27,6 +27,31 @@ from danling.tensors import NestedTensor
 
 
 class TestCategorical:
+    @pytest.mark.parametrize("batch_first", [True, False])
+    @pytest.mark.parametrize("shapes", [((2, 3), (4, 3)), ((2, 0), (4, 0)), ((0, 0), (4, 3))])
+    def test_moments(self, device, batch_first, shapes):
+        parts = [torch.randn(shape, dtype=torch.float64, device=device) for shape in shapes]
+        dist = Categorical(logits=NestedTensor(parts, batch_first=batch_first))
+        expected = tuple(part.new_full(part.shape[:-1], torch.nan) for part in parts)
+        for moment in (dist.mean, dist.variance):
+            torch.testing.assert_close(moment.unbind(int(not batch_first)), expected, equal_nan=True)
+
+    @pytest.mark.parametrize("parameter", ["logits", "probs"])
+    def test_support(self, device, parameter):
+        parts = [torch.rand(4, n, 3, device=device, dtype=torch.float64, requires_grad=True) for n in (2, 4)]
+        dist = Categorical(**{parameter: NestedTensor(parts, ragged_dims=(1,))})
+        references = [torch.distributions.Categorical(**{parameter: part}) for part in parts]
+        torch.testing.assert_close(dist.enumerate_support(False).squeeze(1), references[0].enumerate_support(False))
+        support = dist.enumerate_support()
+        torch.testing.assert_close(support.unbind(1), tuple(ref.enumerate_support() for ref in references))
+        actual = dist.log_prob(support)
+        expected = tuple(ref.log_prob(ref.enumerate_support()) for ref in references)
+        torch.testing.assert_close(actual.unbind(1), expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.values().sum(), parts),
+            torch.autograd.grad(sum(t.sum() for t in expected), parts),
+        )
+
     @pytest.mark.parametrize("parameter", ["logits", "probs"])
     @pytest.mark.parametrize("sample_shape", [(), (2, 3)])
     def test_dense(self, device, parameter, sample_shape):

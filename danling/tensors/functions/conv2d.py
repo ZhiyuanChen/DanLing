@@ -27,7 +27,14 @@ from torch import Tensor
 from torch.nn import functional as F
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
-from ..ops import _check_execution_guard, _empty_spatial, _ExecutionGuardKind, _is_compiling, _per_element_unsupported
+from ..ops import (
+    _batch_size,
+    _check_execution_guard,
+    _empty_spatial,
+    _ExecutionGuardKind,
+    _is_compiling,
+    _per_element_unsupported,
+)
 from ._convolution import _has_static_input_channels
 
 if TYPE_CHECKING:
@@ -40,7 +47,7 @@ def _has_size_hint(value: int | torch.SymInt) -> bool:
 
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, _fn=None):
     r"""Convolve packed spatial tiles with each sample's independent boundary."""
-    if len(input) != 0:
+    if _batch_size(input) != 0:
         channel_dim = _packed_pointwise_conv2d_channel_dim(input, weight, stride, padding, dilation, groups)
         if channel_dim is not None:
             return _packed_pointwise_conv2d(input, weight, bias, channel_dim)
@@ -94,7 +101,7 @@ def _can_use_packed_conv2d(input, weight, bias, stride, padding, dilation, group
         or weight.shape[0] <= 0
         or weight.shape[0] % groups != 0
         or any(size <= 0 for size in weight.shape[1:])
-        or input._physical_shape.size(0) == 0
+        or _batch_size(input) == 0
         or input._physical_shape.size(1) != 3
         or input._ragged_dims != (1, 2)
         or input._permutation != (1, 2, 0)
@@ -184,7 +191,7 @@ def _per_element_conv2d(input: NestedTensor, *args, _fn=None, **kwargs) -> Neste
     _per_element_unsupported(input, "conv2d")
     cls = type(input)
     conv2d = F.conv2d if _fn is None else _fn
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         if input._permutation:
             return _empty_spatial(input, conv2d, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))

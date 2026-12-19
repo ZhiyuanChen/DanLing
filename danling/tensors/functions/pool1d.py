@@ -26,7 +26,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..ops import _static_channels_match
+from ..ops import _batch_size, _static_channels_match
 from ._pooling import (
     _from_pool_values,
     _per_element,
@@ -96,7 +96,7 @@ def max_pool1d(
 
 
 def _can_use_packed_pool1d(input: NestedTensor) -> bool:
-    if len(input) == 0 or triton is None or not input.values().is_cuda:
+    if _batch_size(input) == 0 or triton is None or not input.values().is_cuda:
         return False
     if input.values().dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return False
@@ -132,7 +132,7 @@ def _pool1d_output_meta(
         output_packed_sizes.append(out_length)
     if not output_shapes:
         return None
-    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long)
+    return tuple(output_shapes), tuple(output_packed_sizes), torch.tensor(output_shapes, dtype=torch.long, device="cpu")
 
 
 def _pool1d_tile_counts(output_shapes: tuple[tuple[int, ...], ...], tile_length: int) -> tuple[int, ...]:

@@ -52,7 +52,8 @@ class TestEmptySpatial:
     @pytest.mark.parametrize("batch_first", [True, False])
     def test_pooling(self, device, batch_first):
         parts = [torch.randn(2, n, n, device=device, requires_grad=True) for n in (5, 9)]
-        source = NT(parts, batch_first=batch_first, ragged_dims=(1, 2))[:0]
+        source = NT(parts, batch_first=batch_first, ragged_dims=(1, 2))
+        source = source[:0] if batch_first else source[:, :0]
         output, indices = F.max_pool2d(source, 2, return_indices=True)
         dense = torch.empty(0, 2, 9, 9, device=device)
         expected, positions = F.max_pool2d(dense, 2, return_indices=True)
@@ -175,8 +176,9 @@ def operand_for(shape, offset=1.0):
 
 
 def assert_elements_close(output, expected):
-    assert len(output) == len(expected)
-    for actual, reference in zip(output, expected):
+    samples = output.unbind(0 if output.batch_first or output.ndim == 1 else 1)
+    assert len(samples) == len(expected)
+    for actual, reference in zip(samples, expected):
         assert actual.shape == reference.shape
         torch.testing.assert_close(actual.to(reference.dtype), reference)
 
@@ -360,7 +362,8 @@ class TestBroadcastTensors:
         right_shape = (extents[1], 3)
         left = torch.randn(left_shape, device=device, dtype=torch.float64, requires_grad=True)
         right = torch.randn(right_shape, device=device, dtype=torch.float64, requires_grad=True)
-        first = NestedTensor([left], ragged_dims=(int(prefix),), batch_first=not prefix)[:0]
+        first = NestedTensor([left], ragged_dims=(int(prefix),), batch_first=not prefix)
+        first = first[:, :0] if prefix else first[:0]
         second = NestedTensor([right], ragged_dims=(0,))[:0]
         output = torch.broadcast_tensors(first, second)
         physical_shape = torch.broadcast_shapes(left_shape, right_shape)

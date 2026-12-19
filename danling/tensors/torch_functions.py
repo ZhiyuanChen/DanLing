@@ -45,7 +45,7 @@ import contextlib
 import math
 import operator
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
@@ -67,6 +67,7 @@ from .ops import (
     TORCH_UNARY_ELEMENTWISE_OPS,
     NestedTensorAtenRegistry,
     NestedTensorFuncRegistry,
+    _batch_size,
     _binary_op_compile_safe,
     _binary_op_maybe_tensor,
     _bind_fn,
@@ -427,7 +428,7 @@ def _compare(input, other, op, **kwargs) -> bool:
             if op is torch.equal:
                 return False
             raise
-    if len(input) != len(other):
+    if _batch_size(input) != _batch_size(other):
         return False
     if input._has_same_layout(other):
         return op(input.values(), other.values(), **kwargs)
@@ -438,8 +439,8 @@ def _validate_pairwise_batch_length(
     lhs: NestedTensor, rhs: NestedTensor, *, op_name: str, lhs_name: str, rhs_name: str
 ) -> None:
     r"""Validate two NestedTensor operands have matching batch lengths."""
-    lhs_len = len(lhs)
-    rhs_len = len(rhs)
+    lhs_len = _batch_size(lhs)
+    rhs_len = _batch_size(rhs)
     if lhs_len != rhs_len:
         raise ValueError(
             f"{op_name}: NestedTensor batch length mismatch between {lhs_name} and {rhs_name}: "
@@ -785,7 +786,7 @@ def _diff_batch(input: NestedTensor, n: int, prepend: Tensor | None, append: Ten
             physical_dims[axis] = _layout_scalar(maximum)
             torch._check(physical_dims[axis] >= 0)
     logical = list(physical_dims)
-    logical.insert(0 if reference.batch_first or not logical else 1, output_batch)
+    logical.insert(_get_batch_dim(reference), output_batch)
     splits = _tensor_backed_ragged_offsets(output_shape, ragged, dtype=offsets.dtype) if ragged else ()
     result = _packed_with_shape(
         reference,
@@ -840,7 +841,7 @@ def _validate_diff_boundary(input: NestedTensor, boundary: Tensor, dim: int) -> 
             raise RuntimeError("diff expects matching sizes except in the difference dimension")
         return
     if isinstance(boundary, NestedTensor):
-        if len(boundary) != len(input):
+        if _batch_size(boundary) != _batch_size(input):
             raise RuntimeError("diff expects matching batch sizes")
         keep = [axis for axis in range(input._physical_shape.size(1)) if axis != _translate_dim(input, dim)]
         if not type(input)._meta_tensor_equal(
@@ -875,7 +876,7 @@ def _diff_operand_rows(
             counts = shape.prod(dim=1)
             offsets = F.pad(counts.cumsum(0), (1, 0)).to(device)
             scalar_batch = torch.repeat_interleave(
-                torch.arange(len(operand), device=device), counts.to(device), output_size=flat.numel()
+                torch.arange(_batch_size(operand), device=device), counts.to(device), output_size=flat.numel()
             )
             scalar_local = torch.arange(flat.numel(), device=device) - offsets.index_select(0, scalar_batch)
             coordinates = _diff_coordinates(shape, operand._permutation, scalar_batch, scalar_local)
@@ -892,7 +893,7 @@ def _diff_operand_rows(
         element_shape = tuple(size for axis, size in enumerate(operand.shape) if axis != _get_batch_dim(input))
         count = math.prod(element_shape[axis] for axis in ragged)
         values = operand.movedim(_get_batch_dim(input), 0).permute(0, *(1 + axis for axis in input._permutation))
-        values = values.reshape(len(input) * count, *tail)
+        values = values.reshape(_batch_size(input) * count, *tail)
         rows = torch.arange(values.shape[0], device=device)
         batch = torch.div(rows, torch.sym_max(count, 1), rounding_mode="floor")
         local = rows - batch * count
@@ -926,7 +927,7 @@ def _diff_joined_rows(
                 value._physical_shape[:, dim_adj]
                 if isinstance(value, NestedTensor)
                 else input._physical_shape.new_full(
-                    (len(input),), value.shape[_logical_dim_for_element_dim(input, dim_adj)]
+                    (_batch_size(input),), value.shape[_logical_dim_for_element_dim(input, dim_adj)]
                 )
             )
             for value in operands
@@ -985,10 +986,11 @@ def _diff_packed_ragged(
     empty_features = math.prod(values.shape[1:]) == 0
     source_offsets = source_offsets.to(device=device, dtype=torch.long)
     order = tuple(dim for dim in ragged if dim != dim_adj) + (dim_adj,)
-    if dim_adj != ragged[-1] and len(input) and not empty_features:
+    batch_size = _batch_size(input)
+    if dim_adj != ragged[-1] and batch_size and not empty_features:
         indices = torch.arange(values.shape[0], device=device)
         if boundaries:
-            batch = torch.searchsorted(source_offsets[1:], indices, right=True).clamp_max(len(input) - 1)
+            batch = torch.searchsorted(source_offsets[1:], indices, right=True).clamp_max(batch_size - 1)
             local = indices - source_offsets.index_select(0, batch)
         else:
             batch, local = input._packed_batch_local_indices(device=device)
@@ -1000,7 +1002,7 @@ def _diff_packed_ragged(
     # Discard cross-segment windows. Native diff's linear backward does not
     # read their input values, including NaNs in unused dense boundary padding.
     output_values = torch.diff(values, n=n, dim=0)
-    if len(input):
+    if batch_size:
         total = _layout_scalar(counts.sum())
         torch._check(total >= 0)
         if empty_features:
@@ -1008,7 +1010,7 @@ def _diff_packed_ragged(
         else:
             torch._check(total <= values.shape[0])
             batch = torch.repeat_interleave(
-                torch.arange(len(input), device=device), counts.to(device=device), output_size=total
+                torch.arange(batch_size, device=device), counts.to(device=device), output_size=total
             )
             local = torch.arange(total, device=device) - offsets.to(device=device).index_select(0, batch)
             coordinates = _diff_coordinates(physical_shape, ragged, batch, local)
@@ -1018,7 +1020,7 @@ def _diff_packed_ragged(
             output_values = torch.cat((output_values, output_values.new_zeros((1, *output_values.shape[1:]))), dim=0)
             output_values = output_values.index_select(0, rows)
     physical_dims = list(input._max_physical_dims())
-    if boundaries and len(input):
+    if boundaries and batch_size:
         maximum = _layout_scalar(physical_shape[:, dim_adj].max())
         torch._check(maximum >= 0)
         physical_dims[dim_adj] = maximum
@@ -1110,6 +1112,8 @@ def cat(tensors: tuple[Tensor | NestedTensor, ...], dim: int = 0):
             )
 
     dim = _normalize_dim(dim, ref.dim())
+    if not 0 <= dim < ref.dim():
+        raise IndexError("Dimension out of range")
     batch_dim = _get_batch_dim(ref)
 
     def _dense_empty_is_identity(tensor) -> bool:
@@ -1123,24 +1127,38 @@ def cat(tensors: tuple[Tensor | NestedTensor, ...], dim: int = 0):
             return False
         return all(axis == dim or tensor.shape[axis] == ref.shape[axis] for axis in range(ref.dim()))
 
-    tensors = tuple(t for t in tensors if isinstance(t, NestedTensor) or not _dense_empty_is_identity(t))
-    if len(tensors) == 1:
-        return tensors[0]
+    # Empty operands contribute no samples, but still participate in dtype
+    # promotion and autograd. A singleton cat must also allocate fresh storage.
+    active, empty = [], []
+    for tensor in tensors:
+        if isinstance(tensor, NestedTensor):
+            if dim == batch_dim and _batch_size(tensor) == 0:
+                empty.append(tensor.values().reshape(-1))
+                continue
+        elif _dense_empty_is_identity(tensor):
+            empty.append(tensor.reshape(-1))
+            continue
+        elif dim == batch_dim:
+            tensor = NestedTensor([tensor], **ref._meta())
+        active.append(tensor)
+    if not active:
+        return ref._packed_like_unchecked(torch.cat(empty).reshape(ref.values().shape))
+    if empty or len(active) == 1:
+        # Include the empty inputs before any lower-precision intermediate
+        # can round an integer value. Their gradients flow through this cat.
+        position = next(i for i, tensor in enumerate(active) if isinstance(tensor, NestedTensor))
+        source = active[position]
+        dtype = source.dtype
+        for tensor in tensors:
+            dtype = torch.promote_types(dtype, tensor.dtype)
+        values = torch.cat((source.values().to(dtype), *empty))
+        active[position] = source._packed_like_unchecked(values)
+        if len(active) == 1:
+            return active[0]
 
+    tensors = tuple(active)
     if dim == batch_dim:
-        # A dense operand joins the batch as one more element, and an empty NestedTensor
-        # contributes nothing, so both become NestedTensor operands the packed merge can take.
-        state: Mapping = ref._meta()
-        operands = [
-            tensor if isinstance(tensor, NestedTensor) else NestedTensor([tensor], **state)
-            for tensor in tensors
-            if not (isinstance(tensor, NestedTensor) and len(tensor) == 0)
-        ]
-        if not operands:
-            return tensors[0]
-        if len(operands) == 1:
-            return operands[0]
-        merged = NestedTensor._cat_batch_packed(operands)
+        merged = NestedTensor._cat_batch_packed(tensors)
         if merged is not None:
             return merged._packed_like_unchecked(merged.values(), reuse_wrapper=True)
         # The packed merge needs one shared layout; concatenation itself does not. A batch of
@@ -1149,18 +1167,18 @@ def cat(tensors: tuple[Tensor | NestedTensor, ...], dim: int = 0):
         # batch. Rebuild those from the elements. What has no concatenation at all is a
         # dimension every operand holds fixed at conflicting extents -- the result would report
         # a ragged dim no operand has, which is the shape dense torch rejects outright.
-        _reject_batch_cat_that_ragged_a_shared_static_dim(operands)
+        _reject_batch_cat_that_ragged_a_shared_static_dim(tensors)
         _check_execution_guard(_ExecutionGuardKind.EAGER_FALLBACK, "torch_functions.cat")
         if _is_compiling():
             _compile_unsupported("torch.cat along the batch dimension", "the operand layouts differ and are rebuilt")
         rebuilt: list = []
-        for operand in operands:
+        for operand in tensors:
             rebuilt.extend(operand._storage)
         return NestedTensor(rebuilt, **ref._meta())
 
     first: NestedTensor = ref  # the first NestedTensor input (tensors[0] may be dense)
-    nt_lengths = [len(t) for t in tensors if isinstance(t, NestedTensor)]
-    if any(length != len(first) for length in nt_lengths):
+    nt_lengths = [_batch_size(t) for t in tensors if isinstance(t, NestedTensor)]
+    if any(length != _batch_size(first) for length in nt_lengths):
         raise ValueError(
             "NestedTensor cat along non-batch dim requires the same batch length, " f"but got lengths {nt_lengths}."
         )
@@ -1206,7 +1224,7 @@ def cat(tensors: tuple[Tensor | NestedTensor, ...], dim: int = 0):
         )
         return sub[index]
 
-    storage = [torch.cat([_element(t, i) for t in tensors], dim=dim_adj) for i in range(len(first))]
+    storage = [torch.cat([_element(t, i) for t in tensors], dim=dim_adj) for i in range(_batch_size(first))]
     return NestedTensor(storage, **first._meta())
 
 
@@ -1307,7 +1325,7 @@ def _cat_packed_non_batch(tensors, first: NestedTensor, dim_adj: int):
         lengths = offsets[1:] - offsets[:-1]
         rows = tensor.values().shape[0]
         batch_index = torch.repeat_interleave(
-            torch.arange(len(tensor), device=device, dtype=torch.long), lengths, output_size=rows
+            torch.arange(_batch_size(tensor), device=device, dtype=torch.long), lengths, output_size=rows
         )
         local = torch.arange(rows, device=device, dtype=torch.long) - offsets[:-1][batch_index]
         destinations.append(new_offsets_dev[:-1][batch_index] + prefix[batch_index] + local)
@@ -1343,8 +1361,10 @@ def _cat_packed_ragged_axis(tensors: tuple[NestedTensor, ...], dim_adj: int):
     reference = next((tensor for tensor in tensors if dim_adj in tensor._ragged_dims), None)
     if reference is None:
         return None
-    if all(tensor._ragged_dims == reference._ragged_dims and tensor._ragged_rank == 1 for tensor in tensors):
-        return None  # The existing sole-ragged-axis path needs only segment offsets.
+    if _batch_size(reference) and all(
+        tensor._ragged_dims == reference._ragged_dims and tensor._ragged_rank == 1 for tensor in tensors
+    ):
+        return None  # For nonempty batches, segment offsets suffice for a single ragged axis.
     nonjoining_ragged = set(reference._ragged_dims) - {dim_adj}
     rank = int(reference._physical_shape.size(1))
     if any(
@@ -1369,9 +1389,14 @@ def _cat_packed_ragged_axis(tensors: tuple[NestedTensor, ...], dim_adj: int):
     offsets = F.pad(packed_sizes_tensor.cumsum(0), (1, 0))
     # Changing true joining lengths changes their padded maximum. Reading that
     # metadata remains the same eager contract as the existing rebuilt cat path.
-    if _is_compiling() or _is_fake_tensor(physical_shape):
+    if not _batch_size(reference):
+        extents = list(reference._max_physical_dims())
+        extents[dim_adj] = builtins.sum(tensor._max_physical_dims()[dim_adj] for tensor in tensors)
+        outer_size = reference._logical_shape_from_physical_dims(extents)
+    elif _is_compiling() or _is_fake_tensor(physical_shape):
         _compile_unsupported("torch.cat", "the new joining-axis padded extent is data-dependent")
-    outer_size = reference._logical_shape_from_physical_dims(physical_shape.amax(dim=0).tolist())
+    else:
+        outer_size = reference._logical_shape_from_physical_dims(physical_shape.amax(dim=0).tolist())
     device = reference.device
     shape_device = physical_shape.to(device=device)
     offsets_device = offsets.to(device=device)
@@ -1549,7 +1574,7 @@ def _broadcast_nested_tensors_packed(tensors):
         return None
 
     ref = _broadcast_layout_reference(tensors)
-    empty = len(ref) == 0
+    empty = _batch_size(ref) == 0
     if not empty and any(t.device != ref.device for t in tensors):
         return None
 
@@ -1570,7 +1595,7 @@ def _broadcast_nested_tensors_packed(tensors):
             source_shapes.append(tensor._element_shapes)
 
     output_shapes = []
-    for index in range(len(ref)):
+    for index in range(_batch_size(ref)):
         try:
             output_shapes.append(tuple(torch.broadcast_shapes(*(shapes[index] for shapes in source_shapes))))
         except RuntimeError:
@@ -1642,7 +1667,7 @@ def _broadcast_nested_tensors_packed(tensors):
     output_permutation = output_varying + output_static
     packed_sizes = tuple(type(ref)._packed_size_from_shape(shape, output_varying) for shape in output_shapes)
     output_offsets = type(ref)._offsets_from_sizes(packed_sizes, dtype=ref._offsets.dtype)
-    output_shape = ref._physical_shape.new_tensor(output_shapes).reshape(len(ref), output_rank)
+    output_shape = ref._physical_shape.new_tensor(output_shapes).reshape(_batch_size(ref), output_rank)
     output_logical_shape = ref._logical_shape_from_physical_dims(output_extents)
 
     if empty:
@@ -1812,12 +1837,12 @@ def broadcast_tensors(*tensors):
     ref = _broadcast_layout_reference(tensors)
     if ref is None:
         return torch.broadcast_tensors(*tensors)
-    n = len(ref)
+    n = _batch_size(ref)
     for t in tensors:
-        if isinstance(t, NestedTensor) and len(t) != n:
+        if isinstance(t, NestedTensor) and _batch_size(t) != n:
             raise ValueError(
                 "torch.broadcast_tensors requires all NestedTensor operands to share the batch "
-                f"length, but got {len(t)} and {n}."
+                f"length, but got {_batch_size(t)} and {n}."
             )
 
     if n == 0 and all(isinstance(tensor, NestedTensor) for tensor in tensors):
@@ -1995,7 +2020,7 @@ def _split_like(input: NestedTensor, dim: int, spans_for, op_name: str):
     dim = _normalize_dim(dim, input.dim())
     batch_dim = _get_batch_dim(input)
     if dim == batch_dim:
-        spans = spans_for(len(input))
+        spans = spans_for(_batch_size(input))
         return tuple(_packed_batch_slice(input, start, length, op_name) for start, length in spans)
 
     dim_adj = _translate_dim(input, dim)
@@ -2004,7 +2029,7 @@ def _split_like(input: NestedTensor, dim: int, spans_for, op_name: str):
         spans = spans_for(int(input.values().shape[values_dim]))
         return tuple(_packed_static_slice(input, dim_adj, start, length) for start, length in spans)
 
-    if len(input) == 0 and input._ragged_dims_explicit:
+    if _batch_size(input) == 0 and input._ragged_dims_explicit:
         extent = int(input._max_physical_dims()[dim_adj])
         sole_ragged = _packed_sole_ragged_dim(input, dim_adj)
         outputs = []
@@ -2295,7 +2320,7 @@ def stack(*args, **kwargs):
         for t in tensors[1:]
     ):
         raise ValueError("All NestedTensor inputs must share batch_first, padding_value, and mask_value to stack.")
-    if any(len(t) != len(first) for t in tensors[1:]):
+    if any(_batch_size(t) != _batch_size(first) for t in tensors[1:]):
         raise ValueError("All NestedTensor inputs must have the same batch length to stack.")
     if any(not first._has_same_structure(t) for t in tensors[1:]):
         raise NotImplementedError("torch.stack for NestedTensor requires all inputs to share the same packed layout.")
@@ -2349,7 +2374,7 @@ def stack(*args, **kwargs):
                 packed_sizes=first._packed_sizes,
                 element_shapes=element_shapes,
             )
-        column = first._physical_shape.new_full((len(first), 1), stack_size)
+        column = first._physical_shape.new_full((_batch_size(first), 1), stack_size)
         new_physical_shape = torch.cat(
             (first._physical_shape[:, :storage_dim], column, first._physical_shape[:, storage_dim:]),
             dim=1,
@@ -2375,7 +2400,7 @@ def stack(*args, **kwargs):
         "device": first.device,
         "dtype": first.dtype,
     }
-    storage = [torch.stack([t._storage[i] for t in tensors], dim=storage_dim) for i in range(len(first))]
+    storage = [torch.stack([t._storage[i] for t in tensors], dim=storage_dim) for i in range(_batch_size(first))]
     return NestedTensor(storage, **state)
 
 
@@ -2514,25 +2539,23 @@ def feature_alpha_dropout(input: NestedTensor, p: float = 0.5, train: bool = Fal
 
 @NestedTensorFuncRegistry.implement(torch.Tensor.__getitem__, compile_safe=True)
 def getitem(input: Tensor, index):
-    r"""Index dense tensors with packed integer lookups or boolean masks."""
+    r"""Apply logical indexing or use packed indices to read a dense tensor."""
     from .aten_functions import per_element_fallback
     from .nested_tensor import NestedTensor
+
+    if isinstance(input, NestedTensor):
+        return input[index]
 
     nested_index = index[0] if isinstance(index, tuple) and len(index) == 1 else index
     if (
         isinstance(input, Tensor)
-        and not isinstance(input, NestedTensor)
         and input.dim() == 1
         and isinstance(nested_index, NestedTensor)
         and nested_index.dtype not in (torch.bool, torch.uint8)
     ):
         return nested_index._packed_like_unchecked(input[nested_index.values()])
     indices = list(index) if isinstance(index, tuple) else [index]
-    if (
-        not isinstance(input, NestedTensor)
-        and isinstance(nested_index, NestedTensor)
-        and nested_index.dtype == torch.bool
-    ):
+    if isinstance(nested_index, NestedTensor) and nested_index.dtype == torch.bool:
         op = torch.ops.aten.index.Tensor
         return NestedTensorAtenRegistry[op](op, (input, indices), {})
     return per_element_fallback(torch.ops.aten.index.Tensor, (input, indices), {})
@@ -2540,9 +2563,13 @@ def getitem(input: Tensor, index):
 
 @NestedTensorFuncRegistry.implement(torch.Tensor.__setitem__, compile_safe=True)
 def setitem(input: Tensor, index, value):
-    r"""Keep packed boolean assignment above native dense autograd."""
+    r"""Apply logical assignment or write a packed boolean selection to a dense tensor."""
     from .aten_functions import _dense_boolean_index_coordinates
     from .nested_tensor import NestedTensor
+
+    if isinstance(input, NestedTensor):
+        input[index] = value
+        return None
 
     indices = list(index) if isinstance(index, tuple) else [index]
     coordinates = _dense_boolean_index_coordinates(input, indices)
@@ -2757,18 +2784,19 @@ def index_add(input: NestedTensor, dim: int, index, source, *, alpha=1):
         source = aligned_source
 
     if isinstance(source, NestedTensor):
-        if len(source) != len(input):
+        if _batch_size(source) != _batch_size(input):
             raise ValueError(
                 "NestedTensor batch length mismatch between input and source: "
-                f"input={len(input)}, source={len(source)}"
+                f"input={_batch_size(input)}, source={_batch_size(source)}"
             )
         if not isinstance(index, NestedTensor):
             # Only the NestedTensor source case preserves per-element boundaries well enough
             # for the aten handler to recover a packed fast path on static dims.
             return torch.ops.aten.index_add.default(input, dim, index, source, alpha=alpha)
-    if isinstance(index, NestedTensor) and len(index) != len(input):
+    if isinstance(index, NestedTensor) and _batch_size(index) != _batch_size(input):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and index: " f"input={len(input)}, index={len(index)}"
+            "NestedTensor batch length mismatch between input and index: "
+            f"input={_batch_size(input)}, index={_batch_size(index)}"
         )
 
     storage = []
@@ -2796,17 +2824,18 @@ def index_copy(input: NestedTensor, dim: int, index, source):
         source = aligned_source
 
     if isinstance(source, NestedTensor):
-        if len(source) != len(input):
+        if _batch_size(source) != _batch_size(input):
             raise ValueError(
                 "NestedTensor batch length mismatch between input and source: "
-                f"input={len(input)}, source={len(source)}"
+                f"input={_batch_size(input)}, source={_batch_size(source)}"
             )
         if not isinstance(index, NestedTensor):
             # NestedTensor source with plain Tensor index can use the aten fast path.
             return torch.ops.aten.index_copy.default(input, dim, index, source)
-    if isinstance(index, NestedTensor) and len(index) != len(input):
+    if isinstance(index, NestedTensor) and _batch_size(index) != _batch_size(input):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and index: " f"input={len(input)}, index={len(index)}"
+            "NestedTensor batch length mismatch between input and index: "
+            f"input={_batch_size(input)}, index={_batch_size(index)}"
         )
 
     storage = []
@@ -2859,13 +2888,15 @@ def index_put(input: NestedTensor, indices, values, accumulate: bool = False):
         values = aligned_values
 
     for idx in indices:
-        if isinstance(idx, NestedTensor) and len(idx) != len(input):
+        if isinstance(idx, NestedTensor) and _batch_size(idx) != _batch_size(input):
             raise ValueError(
-                "NestedTensor batch length mismatch between input and index: " f"input={len(input)}, index={len(idx)}"
+                "NestedTensor batch length mismatch between input and index: "
+                f"input={_batch_size(input)}, index={_batch_size(idx)}"
             )
-    if isinstance(values, NestedTensor) and len(values) != len(input):
+    if isinstance(values, NestedTensor) and _batch_size(values) != _batch_size(input):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and values: " f"input={len(input)}, values={len(values)}"
+            "NestedTensor batch length mismatch between input and values: "
+            f"input={_batch_size(input)}, values={_batch_size(values)}"
         )
 
     if all(isinstance(idx, Tensor) and not isinstance(idx, NestedTensor) for idx in indices) and isinstance(
@@ -2970,9 +3001,10 @@ def masked_fill(input: NestedTensor, mask, value):
     if aligned_mask is not None:
         mask = aligned_mask
     if isinstance(mask, NestedTensor):
-        if len(input) != len(mask):
+        if _batch_size(input) != _batch_size(mask):
             raise ValueError(
-                "NestedTensor batch length mismatch between input and mask: " f"input={len(input)}, mask={len(mask)}"
+                "NestedTensor batch length mismatch between input and mask: "
+                f"input={_batch_size(input)}, mask={_batch_size(mask)}"
             )
         # A mask with the same ragged rows may still broadcast a singleton
         # static tail directly over the packed values.
@@ -3034,13 +3066,15 @@ def masked_scatter(input: NestedTensor, mask, source):
     aligned_source = input._maybe_exact_shape_nested_like(source)
     if aligned_source is not None:
         source = aligned_source
-    if isinstance(mask, NestedTensor) and len(input) != len(mask):
+    if isinstance(mask, NestedTensor) and _batch_size(input) != _batch_size(mask):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and mask: " f"input={len(input)}, mask={len(mask)}"
+            "NestedTensor batch length mismatch between input and mask: "
+            f"input={_batch_size(input)}, mask={_batch_size(mask)}"
         )
-    if isinstance(source, NestedTensor) and len(input) != len(source):
+    if isinstance(source, NestedTensor) and _batch_size(input) != _batch_size(source):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and source: " f"input={len(input)}, source={len(source)}"
+            "NestedTensor batch length mismatch between input and source: "
+            f"input={_batch_size(input)}, source={_batch_size(source)}"
         )
 
     if (
@@ -3103,9 +3137,10 @@ def masked_select(input: NestedTensor, mask):
     if aligned_mask is not None:
         mask = aligned_mask
     if isinstance(mask, NestedTensor):
-        if len(input) != len(mask):
+        if _batch_size(input) != _batch_size(mask):
             raise ValueError(
-                "NestedTensor batch length mismatch between input and mask: " f"input={len(input)}, mask={len(mask)}"
+                "NestedTensor batch length mismatch between input and mask: "
+                f"input={_batch_size(input)}, mask={_batch_size(mask)}"
             )
         # Packed masked_select is only valid when the mask is exact-shape, has matching
         # packed layout, and we have concrete mask values.
@@ -3154,7 +3189,7 @@ def nonzero(input: NestedTensor, *, out=None, as_tuple: bool = False):
     if out is not None:
         raise NotImplementedError("torch.nonzero(..., out=...) is not supported for NestedTensor.")
 
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         if as_tuple:
             return ()
         return NestedTensor([], device=input.device, dtype=torch.long, **input._meta(include_dtype=False))
@@ -3314,9 +3349,10 @@ def take(input: NestedTensor, index, *, out=None):
         raise NotImplementedError("torch.take(..., out=...) is not supported for NestedTensor.")
 
     if isinstance(index, NestedTensor):
-        if len(input) != len(index):
+        if _batch_size(input) != _batch_size(index):
             raise ValueError(
-                "NestedTensor batch length mismatch between input and index: " f"input={len(input)}, index={len(index)}"
+                "NestedTensor batch length mismatch between input and index: "
+                f"input={_batch_size(input)}, index={_batch_size(index)}"
             )
         return NestedTensor(torch.take(t.reshape(-1), i) for t, i in zip(input._storage, index._storage))
 
@@ -3394,10 +3430,10 @@ if hasattr(torch, "take_along_dim"):
         aligned_indices = input._maybe_exact_shape_nested_like(indices)
         if aligned_indices is not None:
             indices = aligned_indices
-        if isinstance(indices, NestedTensor) and len(input) != len(indices):
+        if isinstance(indices, NestedTensor) and _batch_size(input) != _batch_size(indices):
             raise ValueError(
                 "NestedTensor batch length mismatch between input and indices: "
-                f"input={len(input)}, indices={len(indices)}"
+                f"input={_batch_size(input)}, indices={_batch_size(indices)}"
             )
 
         if (
@@ -3420,8 +3456,8 @@ if hasattr(torch, "take_along_dim"):
                 checked = list(aligned)
                 # Only retained axes broadcast; the selected extent is arbitrary.
                 checked[dim % input.dim()] = 1
-                checked[_get_batch_dim(input)] = len(input)
-                if aligned[_get_batch_dim(input)] in (1, len(input)) and _dense_alignment_is_valid(
+                checked[_get_batch_dim(input)] = _batch_size(input)
+                if aligned[_get_batch_dim(input)] in (1, _batch_size(input)) and _dense_alignment_is_valid(
                     input, tuple(checked)
                 ):
                     index_values = _dense_alignment_to_values(
@@ -3550,9 +3586,10 @@ def where(condition, input, other):
     input_nt = to_nested(input, ref)
     other_nt = to_nested(other, ref)
     for nested in (cond_nt, input_nt, other_nt):
-        if len(nested) != len(ref):
+        if _batch_size(nested) != _batch_size(ref):
             raise ValueError(
-                "NestedTensor batch length mismatch between ref and nested: " f"ref={len(ref)}, nested={len(nested)}"
+                "NestedTensor batch length mismatch between ref and nested: "
+                f"ref={_batch_size(ref)}, nested={_batch_size(nested)}"
             )
     return NestedTensor(
         (torch.where(c, x, y) for c, x, y in zip(cond_nt._storage, input_nt._storage, other_nt._storage)),
@@ -3643,7 +3680,10 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1, out=None):
             return _packed_with_tail_from_values(vec1, values)
         if _is_compiling():
             _compile_unsupported("torch.addr", "only packed NestedTensor-vector outer-product cases are compile-safe")
-        return NestedTensor((torch.addr(input, t, vec2, beta=beta, alpha=alpha) for t in vec1), **vec1._meta())
+        return NestedTensor(
+            (torch.addr(input, t, vec2, beta=beta, alpha=alpha) for t in vec1.unbind(_get_batch_dim(vec1))),
+            **vec1._meta(),
+        )
     if isinstance(vec2, NestedTensor) and not isinstance(vec1, NestedTensor):
         if (
             isinstance(vec1, Tensor)
@@ -3672,7 +3712,10 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1, out=None):
             )
         if _is_compiling():
             _compile_unsupported("torch.addr", "only packed vector-with-NestedTensor cases are compile-safe")
-        return NestedTensor((torch.addr(input, vec1, t, beta=beta, alpha=alpha) for t in vec2), **vec2._meta())
+        return NestedTensor(
+            (torch.addr(input, vec1, t, beta=beta, alpha=alpha) for t in vec2.unbind(_get_batch_dim(vec2))),
+            **vec2._meta(),
+        )
 
     return torch.addr(input, vec1, vec2, beta=beta, alpha=alpha)
 
@@ -3732,7 +3775,7 @@ def _matrix_last2_to_scalar_public(input, op):
         "linalg.det: A must be batches of square matrices",
     )
     device = input.device
-    batch = len(input)
+    batch = _batch_size(input)
     rows = input._physical_shape[:, 0].to(device=device, dtype=torch.long)
     cols = input._physical_shape[:, 1].to(device=device, dtype=torch.long)
     max_rows, max_cols = input._max_physical_dims()
@@ -3781,7 +3824,7 @@ def _packed_flatten_elements(source):
     lengths = source._physical_shape.prod(1)
     offsets = _offsets_from_packed_lengths(lengths).to(values.device)
     batch = torch.repeat_interleave(
-        torch.arange(len(source), device=values.device), lengths.to(values.device), output_size=values.numel()
+        torch.arange(_batch_size(source), device=values.device), lengths.to(values.device), output_size=values.numel()
     )
     local = torch.arange(values.numel(), device=values.device) - offsets[batch]
     indices = _packed_index_from_element_flat(source, batch, local)
@@ -3797,7 +3840,7 @@ def _packed_diagflat(input, offset):
     torch._check(output_size >= 0)
     output = flat.new_zeros((output_size,))
     batch = torch.repeat_interleave(
-        torch.arange(len(input), device=flat.device), lengths.to(flat.device), output_size=flat.numel()
+        torch.arange(_batch_size(input), device=flat.device), lengths.to(flat.device), output_size=flat.numel()
     )
     starts = _offsets_from_packed_lengths(lengths).to(flat.device)
     local = torch.arange(flat.numel(), device=flat.device) - starts[batch]
@@ -3830,7 +3873,7 @@ def diag(input, diagonal=0):
     torch._check(output_size >= 0)
     device = input.values().device
     batch = torch.repeat_interleave(
-        torch.arange(len(input), device=device), lengths.to(device), output_size=output_size
+        torch.arange(_batch_size(input), device=device), lengths.to(device), output_size=output_size
     )
     local = torch.arange(output_size, device=device) - _offsets_from_packed_lengths(lengths).to(device)[batch]
     columns = input._physical_shape[:, 1].to(device)[batch]
@@ -3860,7 +3903,7 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
 
 def _has_uniform_packed_vector_lengths(source) -> bool:
     r"""Return whether a packed vector batch can reshape to ``[B, -1]`` safely."""
-    if len(source) == 0:
+    if _batch_size(source) == 0:
         return False
     if source._packed_sizes is not None:
         return len(set(source._packed_sizes)) == 1
@@ -3899,7 +3942,7 @@ def dot(input, other, *, out=None):
                 and input._has_same_structure(other)
                 and _has_uniform_packed_vector_lengths(input)
             ):
-                values = (input.values() * other.values()).view(len(input), -1).sum(dim=1)
+                values = (input.values() * other.values()).view(_batch_size(input), -1).sum(dim=1)
                 return input._from_scalar_result_values(values)
             if _is_compiling():
                 _compile_unsupported("torch.dot", "only uniform packed NestedTensor vector pairs are compile-safe")
@@ -3972,7 +4015,7 @@ def einsum(equation, *operands):
         if ref_idx < len(lhs_terms) and len(lhs_terms[ref_idx]) == ref.dim():
             stripped = _einsum_strip_batch(normalized_equation)
     elem_equation, batched = stripped if stripped is not None else (None, None)
-    n = len(ref._storage)
+    n = _batch_size(ref)
     results = []
     for elem_idx in range(n):
         elem_operands = []
@@ -4012,11 +4055,11 @@ def _einsum_prefix_layout(ref: NestedTensor, prefix_rank: int, dense_prefixes: t
         if prefix[_logical_dim_for_element_dim(ref, dim)] == 1
         and broadcast_prefix[_logical_dim_for_element_dim(ref, dim)] != 1
     }
-    if batch_size == len(ref) and not replacements and not shared_dims:
+    if batch_size == _batch_size(ref) and not replacements and not shared_dims:
         return ref
 
-    shape = ref._physical_shape.expand(batch_size, -1).clone() if len(ref) == 1 else ref._physical_shape.clone()
-    factor = batch_size if len(ref) == 1 else 1
+    shape = ref._physical_shape.expand(batch_size, -1).clone() if _batch_size(ref) == 1 else ref._physical_shape.clone()
+    factor = batch_size if _batch_size(ref) == 1 else 1
     logical_shape = list(ref.shape)
     logical_shape[batch_dim] = batch_size
     for dim, size in replacements.items():
@@ -4061,7 +4104,7 @@ def _einsum_prefix_values(source: NestedTensor, layout: NestedTensor):
     r"""Read an operand at the expanded layout's actual packed coordinates."""
     batch, local = layout._packed_batch_local_indices(device=source.device)
     coordinates = layout._packed_varying_coords(batch, local, device=source.device)
-    source_batch = torch.zeros_like(batch) if len(source) == 1 else batch
+    source_batch = torch.zeros_like(batch) if _batch_size(source) == 1 else batch
     shape = source._physical_shape.to(device=source.device).index_select(0, source_batch)
     source_local = torch.zeros_like(local)
     for dim, coordinate in zip(layout.ragged_dims, coordinates):
@@ -4354,7 +4397,7 @@ def _einsum_bhk_bhlk_to_bhl(query_states, key_states):
         return None
     if key_states._varying_dims != (1,):
         return None
-    if query_states.shape[0] != len(key_states):
+    if query_states.shape[0] != _batch_size(key_states):
         return None
     if query_states.shape[1] != key_states.values().shape[1] or query_states.shape[2] != key_states.values().shape[2]:
         return None
@@ -4381,7 +4424,8 @@ def _einsum_bhl_bhlv_to_bhv(attention_probs, value_states):
 
     if not isinstance(attention_probs, NestedTensor) or not isinstance(value_states, NestedTensor):
         return None
-    if len(attention_probs) != len(value_states):
+    batch_size = _batch_size(attention_probs)
+    if batch_size != _batch_size(value_states):
         return None
     if not _offsets_match_identity_if_fake(attention_probs._offsets, value_states._offsets):
         return None
@@ -4404,22 +4448,22 @@ def _einsum_bhl_bhlv_to_bhv(attention_probs, value_states):
     weighted_values = attention_probs.values().unsqueeze(-1) * value_states.values()
     heads = int(weighted_values.shape[1])
     value_dim = int(weighted_values.shape[2])
-    context = weighted_values.new_zeros((len(attention_probs), heads, value_dim))
+    context = weighted_values.new_zeros((batch_size, heads, value_dim))
     context = context.index_add(0, batch_idx, weighted_values)
 
     new_offsets = (
         torch.arange(
-            len(attention_probs) + 1,
+            batch_size + 1,
             dtype=attention_probs._offsets.dtype,
             device=attention_probs._offsets.device,
         )
         * heads
     )
-    new_values = context.reshape(len(attention_probs) * heads, value_dim)
+    new_values = context.reshape(batch_size * heads, value_dim)
     new_shape = attention_probs._physical_shape.new_tensor((heads, value_dim)).reshape(1, 2)
-    new_shape = new_shape.expand(len(attention_probs), -1).clone()
-    element_shapes = tuple((heads, value_dim) for _ in range(len(attention_probs)))
-    packed_sizes = tuple(heads for _ in range(len(attention_probs)))
+    new_shape = new_shape.expand(batch_size, -1).clone()
+    element_shapes = tuple((heads, value_dim) for _ in range(batch_size))
+    packed_sizes = tuple(heads for _ in range(batch_size))
     return _packed_with_shape(
         attention_probs,
         new_values,
@@ -4763,38 +4807,27 @@ def matmul(input, other, *, out=None):
             "only matched-structure packed matmul and dense-tensor fast paths are compile-safe",
         )
 
-    if isinstance(input, NestedTensor) and isinstance(other, NestedTensor):
-        if len(input) != len(other):
-            raise ValueError(
-                "NestedTensor batch length mismatch between input and other: " f"input={len(input)}, other={len(other)}"
-            )
-        return NestedTensor((torch.matmul(x, y) for x, y in zip(input, other)), **input._meta())
-
     if isinstance(input, NestedTensor):
-        aligned_other = input._maybe_exact_shape_nested_like(other)
-        if aligned_other is not None:
+        reference = input
+        if not isinstance(other, NestedTensor):
+            aligned_other = input._maybe_exact_shape_nested_like(other)
+            if aligned_other is None:
+                return NestedTensor(
+                    (torch.matmul(t, other) for t in input.unbind(_get_batch_dim(input))), **input._meta()
+                )
             other = aligned_other
-            if len(input) != len(other):
-                raise ValueError(
-                    "NestedTensor batch length mismatch between input and other: "
-                    f"input={len(input)}, other={len(other)}"
-                )
-            return NestedTensor((torch.matmul(x, y) for x, y in zip(input, other)), **input._meta())
-        return NestedTensor((torch.matmul(t, other) for t in input), **input._meta())
-
-    if isinstance(other, NestedTensor):
+    elif isinstance(other, NestedTensor):
+        reference = other
         aligned_input = other._maybe_exact_shape_nested_like(input)
-        if aligned_input is not None:
-            input = aligned_input
-            if len(input) != len(other):
-                raise ValueError(
-                    "NestedTensor batch length mismatch between input and other: "
-                    f"input={len(input)}, other={len(other)}"
-                )
-            return NestedTensor((torch.matmul(x, y) for x, y in zip(input, other)), **other._meta())
-        return NestedTensor((torch.matmul(input, t) for t in other), **other._meta())
+        if aligned_input is None:
+            return NestedTensor((torch.matmul(input, t) for t in other.unbind(_get_batch_dim(other))), **other._meta())
+        input = aligned_input
+    else:
+        return torch.matmul(input, other)
 
-    return torch.matmul(input, other)
+    _validate_pairwise_batch_length(input, other, op_name="matmul", lhs_name="input", rhs_name="other")
+    pairs = zip(input.unbind(_get_batch_dim(input)), other.unbind(_get_batch_dim(other)))
+    return NestedTensor((torch.matmul(x, y) for x, y in pairs), **reference._meta())
 
 
 @NestedTensorFuncRegistry.implement(torch.matrix_exp)
@@ -4929,7 +4962,7 @@ def outer(input, vec2, *, out=None):
             return _packed_with_tail_from_values(input, torch.outer(input.values(), vec2))
         if _is_compiling():
             _compile_unsupported("torch.outer", "only packed vector outer-product cases are compile-safe")
-        return NestedTensor((torch.outer(t, vec2) for t in input), **input._meta())
+        return NestedTensor((torch.outer(t, vec2) for t in input.unbind(_get_batch_dim(input))), **input._meta())
     if isinstance(vec2, NestedTensor):
         if isinstance(input, Tensor) and input.dim() == 1 and vec2.values().dim() == 1:
             values = torch.outer(vec2.values(), input)
@@ -4949,7 +4982,7 @@ def outer(input, vec2, *, out=None):
             )
         if _is_compiling():
             _compile_unsupported("torch.outer", "only packed vector outer-product cases are compile-safe")
-        return NestedTensor((torch.outer(input, t) for t in vec2), **vec2._meta())
+        return NestedTensor((torch.outer(input, t) for t in vec2.unbind(_get_batch_dim(vec2))), **vec2._meta())
 
     return torch.outer(input, vec2)
 
@@ -4995,7 +5028,7 @@ if hasattr(torch, "vdot"):
                     and input._has_same_structure(other)
                     and _has_uniform_packed_vector_lengths(input)
                 ):
-                    values = (torch.conj(input.values()) * other.values()).view(len(input), -1).sum(dim=1)
+                    values = (torch.conj(input.values()) * other.values()).view(_batch_size(input), -1).sum(dim=1)
                     return input._from_scalar_result_values(values)
                 if _is_compiling():
                     _compile_unsupported("torch.vdot", "only uniform packed NestedTensor vector pairs are compile-safe")
@@ -5095,11 +5128,15 @@ def _extrema_values_reduce(input: NestedTensor, dim, keepdim: bool, op, aten_op)
         output = (
             NestedTensorAtenRegistry[aten_op](aten_op, (input, dims, False), {})
             if dims
-            else aten_op(input.values().reshape(len(input), 1), [1], False)
+            else aten_op(input.values().reshape(_batch_size(input), 1), [1], False)
         )
         if isinstance(output, NestedTensor):
             output = output.values()
-        return output.reshape(len(input), *([1] * (input.dim() - 1))) if keepdim else output
+        if keepdim:
+            shape = [1] * input.dim()
+            shape[_get_batch_dim(input)] = _batch_size(input)
+            return output.reshape(shape)
+        return output
     return NestedTensorAtenRegistry[aten_op](aten_op, (input, dims, keepdim), {})
 
 
@@ -5208,7 +5245,7 @@ def count_nonzero(input: NestedTensor, dim: int | Sequence[int] | None = None):
     if dim is None:
         return torch.count_nonzero(input.values())
     dims = [dim] if isinstance(dim, int) else [int(axis) for axis in dim]
-    batch_dim = 0 if input.dim() == 1 else _get_batch_dim(input)
+    batch_dim = _get_batch_dim(input)
     for d in dims:
         if _normalize_dim(d, input.dim()) == batch_dim:
             raise ValueError("count_nonzero along the batch dimension is not supported for NestedTensor.")
@@ -5248,11 +5285,12 @@ def dist(input: NestedTensor, other: NestedTensor | Tensor, p=2):
         input = other.nested_like(input)
     elif not isinstance(other, NestedTensor):
         other = input.nested_like(other)
-    if len(input) != len(other):
+    if _batch_size(input) != _batch_size(other):
         raise ValueError(
-            "NestedTensor batch length mismatch between input and other: " f"input={len(input)}, other={len(other)}"
+            "NestedTensor batch length mismatch between input and other: "
+            f"input={_batch_size(input)}, other={_batch_size(other)}"
         )
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         return torch.empty((0,), device=input.device)
     return torch.stack([torch.dist(x, y, p=p) for x, y in zip(input._storage, other._storage)])
 
@@ -5865,10 +5903,10 @@ def _normalize_batch_repeats(input: NestedTensor, repeats) -> tuple[int | Tensor
         # dtype the way the dense operator does rather than repeating a truncated number of times.
         if repeats.dtype == torch.bool or repeats.is_floating_point() or repeats.is_complex():
             raise NotImplementedError(f"repeat_interleave is not implemented for repeats of dtype {repeats.dtype}")
-        if repeats.numel() != len(input):
+        if repeats.numel() != _batch_size(input):
             raise RuntimeError(
                 "repeat_interleave: repeats must have the same size as input along dim 0, "
-                f"but got {repeats.numel()} and {len(input)}"
+                f"but got {repeats.numel()} and {_batch_size(input)}"
             )
         if bool((repeats < 0).any()):
             raise RuntimeError("Repeats must be non-negative")
@@ -5884,7 +5922,7 @@ def _normalize_batch_repeats(input: NestedTensor, repeats) -> tuple[int | Tensor
         raise TypeError("NestedTensor batch repeat_interleave requires repeats to be an int or a 1-D tensor")
     if repeats < 0:
         raise RuntimeError("Repeats must be non-negative")
-    return repeats, len(input) * repeats
+    return repeats, _batch_size(input) * repeats
 
 
 def _repeat_interleave_packed_batch(
@@ -6075,7 +6113,7 @@ def _view_dtype(input: NestedTensor, dtype: torch.dtype) -> NestedTensor:
     value_dim = _physical_to_values_dim(input, last)
     if value_dim is not None:
         moved = values.movedim(value_dim, -1)
-        if not input._ragged_dims and len(input) == 1:
+        if not input._ragged_dims and _batch_size(input) == 1:
             output = moved.squeeze(0).view(dtype).unsqueeze(0).movedim(-1, value_dim)
         else:
             output = moved.view(dtype).movedim(-1, value_dim)
@@ -6093,17 +6131,17 @@ def _view_dtype(input: NestedTensor, dtype: torch.dtype) -> NestedTensor:
             preserve_ragged_offsets=True,
         )
     strides = {
-        dim: input._physical_shape.new_full((len(input),), values.stride(axis + 1))
+        dim: input._physical_shape.new_full((_batch_size(input),), values.stride(axis + 1))
         for axis, dim in enumerate(input._static_dims)
     }
-    step = input._physical_shape.new_full((len(input),), values.stride(0))
+    step = input._physical_shape.new_full((_batch_size(input),), values.stride(0))
     for dim in reversed(input._varying_dims):
         strides[dim] = step
         step = step * input._physical_shape[:, dim].clamp_min(1)
     if len(input._varying_dims) > 1:
         # Reshaping an empty packed segment uses contiguous strides in packed order.
         empty = input._physical_shape.prod(1) == 0
-        step = input._physical_shape.new_ones((len(input),))
+        step = input._physical_shape.new_ones((_batch_size(input),))
         for dim in reversed(input._permutation):
             strides[dim] = torch.where(empty, step, strides[dim])
             step = step * input._physical_shape[:, dim].clamp_min(1)
@@ -6172,7 +6210,7 @@ def reshape_as(input, other):
 
     if isinstance(input, NestedTensor) and isinstance(other, NestedTensor):
         torch._check(
-            input._physical_shape.shape[0] == other._physical_shape.shape[0],
+            _batch_size(input) == _batch_size(other),
             lambda: "reshape_as requires matching batch sizes",
         )
     if isinstance(input, NestedTensor) and not isinstance(other, NestedTensor):
@@ -6197,11 +6235,11 @@ def reshape_as(input, other):
         flat, lengths = _packed_flatten_elements(input)
     else:
         batch_dim = _get_batch_dim(other)
-        if input.dim() <= batch_dim or input.shape[batch_dim] != len(other):
+        if input.dim() <= batch_dim or input.shape[batch_dim] != _batch_size(other):
             raise RuntimeError("reshape_as requires matching batch sizes")
         batched = input.movedim(batch_dim, 0)
         flat = batched.reshape(-1)
-        lengths = other._physical_shape.new_full((len(other),), math.prod(batched.shape[1:]))
+        lengths = other._physical_shape.new_full((_batch_size(other),), math.prod(batched.shape[1:]))
 
     if lengths.shape != other._physical_shape.shape[:1]:
         raise RuntimeError("reshape_as requires the same number of elements in each sample")
@@ -6211,7 +6249,7 @@ def reshape_as(input, other):
     )
     offsets = _offsets_from_packed_lengths(lengths).to(flat.device)
     batch = torch.repeat_interleave(
-        torch.arange(len(other), device=flat.device), lengths.to(flat.device), output_size=flat.numel()
+        torch.arange(_batch_size(other), device=flat.device), lengths.to(flat.device), output_size=flat.numel()
     )
     local = torch.arange(flat.numel(), device=flat.device) - offsets[batch]
     target = _packed_index_from_element_flat(other, batch, local)
@@ -6239,7 +6277,7 @@ def view_as(input, other):
 
     if isinstance(input, NestedTensor) and isinstance(other, NestedTensor):
         torch._check(
-            input._physical_shape.shape[0] == other._physical_shape.shape[0],
+            _batch_size(input) == _batch_size(other),
             lambda: "view_as requires matching batch sizes",
         )
     if (
@@ -6261,16 +6299,17 @@ def view_as(input, other):
         return result if _uses_packed_view_autograd(input) else _native_shape_result(input, result)
     if not isinstance(input, NestedTensor):
         batch_dim = _get_batch_dim(other)
-        if input.dim() <= batch_dim or input.shape[batch_dim] != len(other):
+        batch_size = _batch_size(other)
+        if input.dim() <= batch_dim or input.shape[batch_dim] != batch_size:
             raise RuntimeError("view_as requires matching batch sizes")
         batched = input.movedim(batch_dim, 0)
         shape = tuple(batched.shape[1:])
         rows = shape[0] if shape else 1
-        values = batched.view(len(other) * rows, *shape[1:])
+        values = batched.view(batch_size * rows, *shape[1:])
         input = type(other)._from_packed_raw(
             values,
-            other._offsets.new_tensor(range(len(other) + 1)) * rows,
-            other._physical_shape.new_tensor(shape).reshape(1, -1).expand(len(other), -1).clone(),
+            other._offsets.new_tensor(range(batch_size + 1)) * rows,
+            other._physical_shape.new_tensor(shape).reshape(1, -1).expand(batch_size, -1).clone(),
             permutation=tuple(range(len(shape))),
             ragged_dims=(0,) if shape else (),
             batch_first=other.batch_first,
@@ -6563,10 +6602,10 @@ def expand(input: NestedTensor, *sizes) -> NestedTensor:
             "adding new leading dimensions is not supported."
         )
     batch_dim = _get_batch_dim(input)
-    if sizes[batch_dim] != -1 and sizes[batch_dim] != len(input):
+    if sizes[batch_dim] != -1 and sizes[batch_dim] != _batch_size(input):
         raise RuntimeError(
-            f"NestedTensor.expand cannot change the batch dimension (size {len(input)}) "
-            f"to {sizes[batch_dim]}; pass -1 or {len(input)} for the batch dim."
+            f"NestedTensor.expand cannot change the batch dimension (size {_batch_size(input)}) "
+            f"to {sizes[batch_dim]}; pass -1 or {_batch_size(input)} for the batch dim."
         )
     elem_sizes = tuple(size for index, size in enumerate(sizes) if index != batch_dim)
     ragged_dims = set(input._varying_dims)
@@ -6624,21 +6663,22 @@ def _uniform_expand_as_target(source: NestedTensor, shape: torch.Size) -> Nested
     r"""Describe a uniform dense target without reading or repacking its values."""
     import math
 
-    batch_dim = 0 if source.dim() == 1 else _get_batch_dim(source)
-    if len(shape) != source.dim() or shape[batch_dim] != len(source):
+    batch_dim = _get_batch_dim(source)
+    batch_size = _batch_size(source)
+    if len(shape) != source.dim() or shape[batch_dim] != batch_size:
         raise RuntimeError("expand_as(): dense target must have matching logical rank and batch extent")
     element_shape = tuple(size for dim, size in enumerate(shape) if dim != batch_dim)
     count = math.prod(element_shape[dim] for dim in source._ragged_dims)
     physical_shape = source._physical_shape.new_tensor(element_shape).reshape(1, len(element_shape))
-    physical_shape = physical_shape.expand(len(source), -1).clone()
-    offsets = torch.arange(len(source) + 1, dtype=source._offsets.dtype, device=source._offsets.device) * count
+    physical_shape = physical_shape.expand(batch_size, -1).clone()
+    offsets = torch.arange(batch_size + 1, dtype=source._offsets.dtype, device=source._offsets.device) * count
     levels = []
-    parents = len(source)
+    parents = batch_size
     for dim in source._ragged_dims:
         width = element_shape[dim]
         levels.append(torch.arange(parents + 1, dtype=offsets.dtype, device=offsets.device) * width)
         parents *= width
-    packed_shape = (len(source) * count, *(element_shape[dim] for dim in source._static_dims))
+    packed_shape = (batch_size * count, *(element_shape[dim] for dim in source._static_dims))
     placeholder = source.values().new_empty(()).expand(packed_shape)
     return type(source)._from_packed_raw(
         placeholder,
@@ -6652,8 +6692,8 @@ def _uniform_expand_as_target(source: NestedTensor, shape: torch.Size) -> Nested
         padding_value=source.padding_value,
         mask_value=source.mask_value,
         pin_memory=False,
-        packed_sizes=(count,) * len(source),
-        element_shapes=(element_shape,) * len(source),
+        packed_sizes=(count,) * batch_size,
+        element_shapes=(element_shape,) * batch_size,
         validate=False,
         mark_dynamic=False,
     )
@@ -6859,8 +6899,8 @@ def _eager_segmented_cdist(
 
 def _packed_cdist_nested(x1: NestedTensor, x2: NestedTensor, p: float, compute_mode: str) -> NestedTensor:
     r"""Compute canonical per-sample cdist without iteration, padding, or cross-sample pairs."""
-    left_batch = x1.element_sizes().shape[0]
-    right_batch = x2.element_sizes().shape[0]
+    left_batch = _batch_size(x1)
+    right_batch = _batch_size(x2)
     if left_batch != right_batch:
         raise ValueError(f"NestedTensor batch length mismatch in cdist: {left_batch} vs {right_batch}")
     p_value = _validate_packed_cdist_operands(x1, x2, p, compute_mode)
@@ -6926,8 +6966,8 @@ def cdist(x1, x2, p: float = 2.0, compute_mode: str = "use_mm_for_euclid_dist_if
             "fullgraph requires two explicit canonical NestedTensor operands with (P_i, M) elements",
         )
     if x1_nested and x2_nested:
-        if len(x1) != len(x2):
-            raise ValueError(f"NestedTensor batch length mismatch in cdist: {len(x1)} vs {len(x2)}")
+        if _batch_size(x1) != _batch_size(x2):
+            raise ValueError(f"NestedTensor batch length mismatch in cdist: {_batch_size(x1)} vs {_batch_size(x2)}")
         parts = [torch.cdist(a, b, p, compute_mode) for a, b in zip(x1._unpack(), x2._unpack())]
     elif x1_nested:
         parts = [torch.cdist(a, x2, p, compute_mode) for a in x1._unpack()]
@@ -7048,7 +7088,7 @@ def transpose(input: NestedTensor, dim0: int, dim1: int) -> NestedTensor:
     batch_dim = _get_batch_dim(input)
     if dim0 != dim1 and (dim0 == batch_dim or dim1 == batch_dim):
         other = dim1 if dim0 == batch_dim else dim0
-        seq_dim = 1 if input.batch_first else 0
+        seq_dim = _logical_dim_for_element_dim(input, 0)
         if other != seq_dim:
             raise ValueError("Cannot transpose the batch dimension with a non-sequence dimension for NestedTensor.")
     if _uses_packed_view_autograd(input):
@@ -7415,7 +7455,7 @@ def _quantile(input: NestedTensor, op, q, dim, keepdim, interpolation):
         ret = [_apply_quantile(t.reshape(-1), reduce_dim=0, keepdim_=False) for t in input._storage]
         output = torch.stack(ret)
         if keepdim:
-            output = output.unsqueeze(0 if input.batch_first else 1)
+            output = output.unsqueeze(batch_dim)
         return output
 
     dim_adj = _translate_dim(input, dim)
@@ -7498,10 +7538,10 @@ def searchsorted(sorted_sequence, values, *, out_int32=False, right=False, side=
     if not isinstance(values, (NestedTensor, Tensor)):
         if sorted_is_nt:
             if sorter_is_nt:
-                if len(sorter) != len(sorted_sequence):
+                if _batch_size(sorter) != _batch_size(sorted_sequence):
                     raise ValueError(
                         "searchsorted: NestedTensor batch length mismatch between sorted_sequence and sorter: "
-                        f"sorted_sequence={len(sorted_sequence)}, sorter={len(sorter)}"
+                        f"sorted_sequence={_batch_size(sorted_sequence)}, sorter={_batch_size(sorter)}"
                     )
                 return NestedTensor(
                     (
@@ -8028,6 +8068,7 @@ for _alias_method, _alias_func in (
     (torch.Tensor.split, torch.split),
     (torch.Tensor.chunk, torch.chunk),
     (torch.Tensor.narrow, torch.narrow),
+    (torch.Tensor.diagonal, torch.diagonal),
     (torch.Tensor.tensor_split, torch.tensor_split),
     (torch.Tensor.vsplit, torch.vsplit),
     (torch.Tensor.hsplit, torch.hsplit),

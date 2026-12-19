@@ -1678,6 +1678,29 @@ class TestIndexingOps:
             gradient.to_dense(), expected_gradient if batch_first else expected_gradient.movedim(0, 1)
         )
 
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_sparse_packed_gather(self, device, shared):
+        values = torch.randn(5, 3, device=device, requires_grad=True)
+        source = NT(values.detach().split((2, 3))).packed_like(values)
+        indices = torch.tensor([[2, 2], [1, 0]], device=device)
+        index = indices if shared else NT([indices, indices], ragged_dims=(1,))
+        output = torch.gather(source, 2, index, sparse_grad=True)
+        expected = [part.gather(1, indices) for part in values.split((2, 3))]
+        torch.testing.assert_close(output.unbind(), expected)
+        gradient = torch.autograd.grad(output.square().sum(), values)[0]
+        reference = torch.autograd.grad(sum(part.square().sum() for part in expected), values)[0]
+        assert gradient.layout == torch.sparse_coo
+        torch.testing.assert_close(gradient.to_dense(), reference)
+
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_scatter_float_index(self, device, shared):
+        parts = [torch.zeros(n, 2, device=device) for n in (2, 3)]
+        source = NT(parts)
+        index = torch.full((1, 2), 0.5, device=device) if shared else NT([part + 0.5 for part in parts])
+        with pytest.raises(RuntimeError, match="dtype"):
+            source.scatter_(1, index, 7.0)
+        torch.testing.assert_close(source.unbind(), parts)
+
     @pytest.mark.parametrize("dense", [True, False])
     @pytest.mark.parametrize("overlap", [True, False])
     def test_index_overlap(self, device, dense, overlap):
@@ -1899,13 +1922,16 @@ class TestIndexingOps:
             compiled(source)
 
     @pytest.mark.parametrize("batch_first", [True, False])
-    def test_select_layout(self, device, batch_first):
-        parts = [torch.randn(m, 3, n, device=device, requires_grad=True) for m, n in ((1, 2), (2, 4))]
-        source = NT(parts, ragged_dims=(0, 2), batch_first=batch_first).transpose(-1, -2)
+    @pytest.mark.parametrize("length", [2, 5])
+    def test_select_layout(self, device, batch_first, length):
+        parts = [torch.randn(m, 3, n, device=device, requires_grad=True) for m, n in ((1, 2), (length, 4))]
+        source = NT(parts, ragged_dims=(0, 2)).transpose(-1, -2)
+        if not batch_first:
+            source = torch.transpose(source, 0, 1)
         elements = [part.transpose(-1, -2) for part in parts]
         for dim in range(source.dim()):
             for index in (0, -1):
-                output = source.select(dim, index)
+                output = torch.select(source, dim, index)
                 batch_dim = 0 if batch_first else 1
                 if dim == batch_dim:
                     torch.testing.assert_close(output, elements[index])
@@ -1919,6 +1945,16 @@ class TestIndexingOps:
                     torch.testing.assert_close(actual, reference)
         with pytest.raises(IndexError):
             source.select(1 if batch_first else 0, 1)
+
+    def test_strided_batch_slice(self, device):
+        parts = [torch.randn(n, 3, device=device, requires_grad=True) for n in (2, 3, 5)]
+        source = NT(parts, ragged_dims=(0,)).transpose(0, 1)
+        output = torch.ops.aten.slice.Tensor(source, 1, 0, None, 2)
+        assert output.shape == (5, 2, 3)
+        torch.testing.assert_close(output.unbind(1), parts[::2])
+        torch.testing.assert_close(
+            torch.autograd.grad(output.square().sum(), parts), [2 * parts[0], torch.zeros_like(parts[1]), 2 * parts[2]]
+        )
 
     @pytest.mark.parametrize("dim,start,stop,step", [(-1, -3, -1, 1), (1, 0, 3, 2)])
     def test_slice_noncanonical_axes_and_gradients(self, device, dim, start, stop, step):
@@ -2154,7 +2190,7 @@ class TestIndexingOps:
         source = NT([part], ragged_dims=(1,), batch_first=False) * 1
 
         def select(value):
-            return value[:, 1:2, :, 1]
+            return value[1:2, :, :, 1]
 
         torch.compiler.reset()
         try:
@@ -2274,6 +2310,19 @@ class TestLinearAlgebraOps:
         source = NT([torch.ones(2, 3), torch.ones(3, 2)], ragged_dims=(0, 1))
         with pytest.raises(RuntimeError, match="square"):
             torch.linalg.det(source)
+
+    @pytest.mark.parametrize("axis", [2, 3], ids=["ragged", "static"])
+    def test_diagonal_before_batch(self, device, axis):
+        parts = [torch.randn(3, n, 5, device=device, requires_grad=True) for n in (2, 4)]
+        source = torch.transpose(NT(parts, ragged_dims=(1,)), 0, 1)
+        actual = torch.diagonal(source, dim1=0, dim2=axis)
+        expected = [part.diagonal(dim1=0, dim2=axis - 1) for part in parts]
+        assert actual.batch_first
+        torch.testing.assert_close(actual.unbind(), expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.square().sum(), parts),
+            torch.autograd.grad(sum(part.square().sum() for part in expected), parts),
+        )
 
     def test_diagonal_and_trace(self):
         nt_diagonal = NT(

@@ -26,7 +26,14 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..ops import _check_execution_guard, _empty_spatial, _ExecutionGuardKind, _is_compiling, _per_element_unsupported
+from ..ops import (
+    _batch_size,
+    _check_execution_guard,
+    _empty_spatial,
+    _ExecutionGuardKind,
+    _is_compiling,
+    _per_element_unsupported,
+)
 from ._convolution import _has_static_input_channels
 
 if TYPE_CHECKING:
@@ -44,7 +51,7 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     stride = _unwrap_single_conv_arg(stride)
     padding = _unwrap_single_conv_arg(padding)
     dilation = _unwrap_single_conv_arg(dilation)
-    if len(input) != 0:
+    if _batch_size(input) != 0:
         channel_dim = _packed_pointwise_conv1d_channel_dim(input, weight, stride, padding, dilation, groups)
         if channel_dim is not None:
             return _packed_pointwise_conv1d(input, weight, bias, channel_dim, stride)
@@ -93,7 +100,7 @@ def _can_use_packed_conv1d(input, weight, bias, stride, padding, dilation, group
     ):
         return False
     if (
-        input._physical_shape.size(0) == 0
+        _batch_size(input) == 0
         or input._physical_shape.size(1) != 2
         or input._ragged_dims != (1,)
         or input._permutation != (1, 0)
@@ -140,7 +147,7 @@ def _packed_depthwise_conv1d(input: NestedTensor, weight: Tensor, bias: Tensor |
     values = input.values()
     channels = values.shape[1]
     out_channels = weight.shape[0]
-    batch_size = len(input)
+    batch_size = _batch_size(input)
     kernel_extent = dilation * (weight.shape[2] - 1) + 1
     input_lengths = input._offsets[1:] - input._offsets[:-1]
     output_lengths = input_lengths + left + right - kernel_extent + 1
@@ -151,7 +158,7 @@ def _packed_depthwise_conv1d(input: NestedTensor, weight: Tensor, bias: Tensor |
     cpu_output_offsets = (
         input._offsets
         if same_lengths
-        else input._offsets + torch.arange(batch_size + 1, dtype=input._offsets.dtype) * shift
+        else input._offsets + torch.arange(batch_size + 1, dtype=input._offsets.dtype, device="cpu") * shift
     )
     packed_sizes = None
     element_shapes = None
@@ -275,12 +282,13 @@ def _packed_pointwise_conv1d(
             packed_sizes = tuple((shape[1] - 1) // stride + 1 for shape in input._element_shapes)
             element_shapes = tuple((out_channels, length) for length in packed_sizes)
         max_length = (input._max_physical_dims()[1] - 1) // stride + 1
-        if len(input) == 1:
+        batch_size = _batch_size(input)
+        if batch_size == 1:
             # The logical capacity may exceed the sole sample's packed length.
             total = (values.shape[0] - 1) // stride + 1
         else:
             total = sum(packed_sizes) if packed_sizes is not None else _layout_scalar(offsets[-1])
-        torch._check(total >= len(input))
+        torch._check(total >= batch_size)
         output_offsets = offsets.to(device=values.device)
         positions = torch.arange(total, device=values.device)
         owner = torch.bucketize(positions, output_offsets[1:], right=True)
@@ -322,7 +330,7 @@ def _per_element_conv1d(input: NestedTensor, *args, _fn=None, **kwargs) -> Neste
     _per_element_unsupported(input, "conv1d")
     cls = type(input)
     conv1d = F.conv1d if _fn is None else _fn
-    if len(input) == 0:
+    if _batch_size(input) == 0:
         if input._permutation:
             return _empty_spatial(input, conv1d, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))
