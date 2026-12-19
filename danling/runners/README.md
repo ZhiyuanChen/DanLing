@@ -130,15 +130,43 @@ rule: minimize `loss`, maximize other metric names.
 
 ## Loss reduction and clipping
 
-Mean losses accumulate as numerators and are divided once by the global window's
-denominator. Weighted CE/NLL uses the valid target class-weight sum. Batch
-`loss_normalizer` metadata can supply a nonnegative real denominator/weight for
-custom objectives. A criterion with `reduction="sum"` accumulates additively;
-with explicit `loss_normalizer`, it declares a summed numerator to divide by that
-denominator. Unknown criteria retain microbatch-mean accumulation by default.
-Custom objectives can override `_get_loss_normalizer()` and `_get_loss_reduction()`.
-Zero-weight microbatches contribute no gradient; an entirely zero-weight global
-window skips the optimizer, step scheduler, EMA and update counter.
+A criterion can return a scalar or a `danling.runners.Loss`. The runner adds
+numerators across microbatches and ranks and divides once per optimizer update.
+Evaluation uses the same contributions. Built-in mean losses count their
+actual observations. CE and NLL count valid labels or their class weights
+after aligning labels with the prediction. An unknown scalar mean counts as
+one observation per microbatch. For targetless scalar means, an input
+`attention_mask` supplies the valid token count. An explicit `Loss` owns
+its reduction regardless of the input mask.
+
+For a custom objective, return its additive terms directly from the criterion
+or override `compute_loss(pred, target)` on the runner. Migrate subclasses that
+overrode `_compute_loss` or `_get_loss_reduction` to this method. The returned
+`Loss` defines the reduction. A masked mean needs no separate criterion.
+
+```python
+from danling.runners import Loss, TorchRunner
+
+
+class MaskedRunner(TorchRunner):
+    def compute_loss(self, pred, target):
+        values, valid = target
+        error = (pred - values).masked_fill(~valid, 0).square()
+        return Loss(error.sum(), valid.sum(), active=valid.any())
+```
+
+- `Loss(total)` accumulates a sum. `Loss(total, weight)` contributes to a mean.
+  A zero weight can still have a numerator, as in class-weighted label smoothing.
+  Use `active=False` to discard both the value and the gradient.
+- Batch metadata `loss_normalizer` or an override of `_get_loss_normalizer(data)`
+  assigns a weight to the batch mean or a denominator to a summed loss.
+  An explicit zero discards the batch. For a pipeline with a prediction-dependent
+  denominator, supply the contribution on each microbatch and omit the override.
+- A window with no active terms or zero total weight skips the optimizer,
+  scheduler, EMA and update counter. Active replicas must agree on sum or mean.
+  Discarded contributions have no vote. A common scale keeps the local
+  backward pass in range and cancels when the optimizer step normalizes
+  the window.
 
 Pipeline `max_grad_norm` uses one model norm across stages and DTensor meshes.
 Runner-owned fp16 scales the backward loss on the final pipeline stage, keeps
@@ -421,7 +449,14 @@ shared-cache `Compiler.compile_modules`; module identities, state-dict names, an
 call hooks remain intact. Unselected modules stay eager. Compilation still
 requires `compile.enabled=True`. For the default `GraphRunner` step,
 `compile.fullgraph` applies to the model and loss together. When the compiler
-backend compiles the backward, native autograd invokes it.
+backend compiles the backward, native autograd invokes it. The default graph
+step returns detached predictions and a differentiable contribution. The
+runner differentiates its numerator using the same scale for the entire
+accumulation window, then reports a detached loss.
+A custom `build_graph_train_step` returns the prediction, the loss and its
+gradients. Differentiate the numerator when returning a `Loss`, or the
+reported scalar when returning a local mean. Use `Loss` whenever a local
+mean can be undefined and the numerator still contributes.
 
 For named activation-checkpoint boundaries, set
 `activation_checkpoint.enabled=True` and `activation_checkpoint.regions=["blocks"]`

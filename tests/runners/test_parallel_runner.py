@@ -31,6 +31,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 
 from danling.runners import ParallelRunner
 from danling.runners.config import RunnerConfig
+from danling.runners.loss import Loss
 from danling.runners.telemetry import LoopTelemetry
 from danling.runners.topology import ParallelContext
 from danling.tensors import NestedTensor
@@ -1504,8 +1505,11 @@ class TestParallelRunnerRuntimeBehavior:
         run_distributed(_pipeline_scaled_backward_worker, worker_args=(device_type,))
 
     @pytest.mark.parametrize("device_type", ["cpu", "cuda"])
-    @pytest.mark.parametrize("lengths", [(2, 2), (1, 3)])
-    def test_scaled_pipeline_update(self, device_type, lengths) -> None:
+    @pytest.mark.parametrize(
+        ("lengths", "objective"),
+        [((2, 2), "mse"), ((1, 3), "mse"), ((1, 3), "mean"), ((1, 3), "sum"), ((1, 3), "custom"), ((1, 3), "dynamic")],
+    )
+    def test_scaled_pipeline_update(self, device_type, lengths, objective) -> None:
         if device_type == "cuda" and not torch.cuda.is_available():
             pytest.skip("CUDA is unavailable")
 
@@ -1542,6 +1546,12 @@ class TestParallelRunnerRuntimeBehavior:
                 self.model = self.model.to(self.device)
                 self.model_parts = [self.model]
 
+            def _get_loss_normalizer(self, data):
+                if objective == "custom":
+                    target = data["target"] if isinstance(data, dict) else data[1]
+                    return float(target.numel())
+                return super()._get_loss_normalizer(data)
+
         runner = LocalRunner(
             {"device": device_type, "logging.enabled": False, "precision": "fp16" if device_type == "cuda" else None}
         )
@@ -1549,10 +1559,21 @@ class TestParallelRunnerRuntimeBehavior:
             runner.grad_scaler = torch.amp.GradScaler(device_type, init_scale=128.0, growth_interval=2)
             inputs = torch.arange(8, dtype=runner.model.weight.dtype, device=device_type).view(4, 2) / 4
             targets = torch.zeros_like(inputs)
+            if objective in {"mean", "sum"}:
+                runner.criterion = nn.CrossEntropyLoss(
+                    weight=inputs.new_tensor([0.0, 1.0]), label_smoothing=0.2, reduction=objective
+                )
+                targets = torch.tensor([0, 1, 1, 1], device=device_type)
             initial = runner.model.weight.detach().clone()
             with runner.infer_context():
                 reference = runner.criterion(runner.model(inputs), targets)
             gradient = torch.autograd.grad(reference, runner.model.weight)[0]
+            if objective == "custom":
+                runner.criterion = nn.functional.mse_loss
+            elif objective == "dynamic":
+                runner.criterion = lambda pred, target: Loss(
+                    (pred - target).square().sum(), target.new_tensor(target.numel())
+                )
             runner.dataloaders["train"] = [(inputs, targets)]
             result = runner.train_epoch()
             torch.testing.assert_close(runner.model.weight, initial - 0.1 * gradient, atol=1e-4, rtol=1e-3)

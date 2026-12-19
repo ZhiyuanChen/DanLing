@@ -25,7 +25,8 @@ import pytest
 import torch
 from torch import nn, optim
 
-from danling.runners import GraphRunner, TorchRunner
+from danling.runners import GraphRunner, Loss, TorchRunner
+from danling.tensors import NestedTensor
 
 
 class EagerRunner(TorchRunner):
@@ -75,6 +76,92 @@ def test_train_step_matches_eager_update() -> None:
     finally:
         eager.close()
         graph.close()
+
+
+@pytest.mark.parametrize("reduction", ["sum", "mean"])
+def test_ragged_accumulation(runner_factory, reduction, isolated_compiler):
+    class Tagger(nn.Linear):
+        def forward(self, inputs):
+            return super().forward(inputs[1:]).transpose(0, 2)
+
+    class Classifier(Runner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = Tagger(2, 2, bias=False)
+            self.criterion = nn.CrossEntropyLoss(
+                weight=torch.tensor([0.0, 1.0]), label_smoothing=0.2, reduction=reduction
+            )
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+
+    runner = runner_factory(
+        {"device": "cpu", "accum_steps": 2, "compile": {"enabled": True, "backend": "aot_eager", "fullgraph": True}},
+        runner_type=Classifier,
+    )
+    parts = [torch.randn(n, 2) for n in (2, 4)]
+    tokens = torch.cat([part[1:] for part in parts])
+    labels = torch.arange(2).repeat_interleave(len(tokens))
+    logits = nn.functional.linear(tokens.repeat(2, 1), runner.model.weight)
+    loss = runner.criterion(logits, labels)
+    expected = runner.model.weight.detach() - 0.1 * torch.autograd.grad(loss, runner.model.weight)[0]
+
+    inputs = NestedTensor(parts, batch_first=False)
+    with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+        for label in (0, 1):
+            targets = torch.tensor([[label, 1, 1], [label, label, label]])
+            runner.train_step((inputs, targets))
+    torch.testing.assert_close(runner.model.weight, expected)
+    assert runner.train_state.global_step == 1
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_shared_derivatives(runner_factory, reduction):
+    class Add(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.left = nn.Parameter(torch.ones(2))
+            self.right = nn.Parameter(torch.ones(2))
+
+        def forward(self, inputs):
+            return self.left + self.right + inputs
+
+    class SumRunner(Runner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = Add()
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+            if reduction == "sum":
+                self.criterion = lambda pred, _: Loss(pred.sum())
+
+    runner = runner_factory({"device": "cpu", "accum_steps": 2}, runner_type=SumRunner)
+    for _ in range(2):
+        runner.train_step((torch.zeros(2), torch.zeros(2)))
+    for param in runner.model.parameters():
+        torch.testing.assert_close(param, torch.full_like(param, 0.8))
+
+
+def test_graph_mean(runner_factory):
+    class CustomGraph(Runner):
+        def __init__(self, config):
+            super().__init__(config)
+            self.model = nn.Linear(2, 2, bias=False)
+            self.criterion = nn.CrossEntropyLoss()
+            self.optimizer = optim.SGD(self.model.parameters(), lr=0.1)
+
+        def build_graph_train_step(self, params):
+            def forward(inputs, target, loss_scale):
+                pred = self.model(inputs)
+                loss = self.criterion(pred, target)
+                return pred.detach(), loss.detach(), torch.autograd.grad(loss * loss_scale, params)
+
+            return forward
+
+    runner = runner_factory({"device": "cpu"}, runner_type=CustomGraph)
+    inputs, targets = torch.eye(2), torch.tensor([0, 1])
+    ref = runner.criterion(runner.model(inputs), targets)
+    expected = runner.model.weight - 0.1 * torch.autograd.grad(ref, runner.model.weight)[0]
+    _, loss = runner.train_step((inputs, targets))
+    torch.testing.assert_close(loss, ref)
+    torch.testing.assert_close(runner.model.weight, expected)
 
 
 @pytest.mark.parametrize("direct", [False, True])

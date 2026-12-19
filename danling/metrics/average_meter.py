@@ -19,8 +19,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from math import nan
+from collections.abc import Iterable, Mapping
+from math import isfinite, nan
 from typing import TYPE_CHECKING
 
 import torch
@@ -90,9 +90,10 @@ class AverageMeter:
 
     _tensor_template: Tensor | None = None
     _local_value: float | Tensor = 0.0
-    _local_n: int = 0
+    _local_n: float = 0
+    _scalar_batch_sum: float = 0.0
     _local_sum: float | Tensor = 0.0
-    _local_count: int = 0
+    _local_count: float = 0
 
     def __init__(self, *, device: torch.device | str | None = None, distributed: bool = True) -> None:
         self.distributed = distributed
@@ -109,13 +110,50 @@ class AverageMeter:
             self.device = torch_device(device)
         self._local_value = 0.0
         self._local_n = 0
+        self._scalar_batch_sum = 0.0
         self._local_sum = 0.0
         self._local_count = 0
         self._tensor_template = None
         return self
 
+    def state_dict(self) -> dict[str, float | Tensor]:
+        """Snapshot the local running and latest statistics without a collective."""
+        return {
+            "value": self._local_value.clone() if isinstance(self._local_value, Tensor) else self._local_value,
+            "n": self._local_n,
+            "batch_sum": self._scalar_batch_sum,
+            "sum": self._local_sum.clone() if isinstance(self._local_sum, Tensor) else self._local_sum,
+            "count": self._local_count,
+        }
+
+    def load_state_dict(self, state: Mapping[str, float | Tensor]) -> None:
+        """Restore statistics on the meter's device, retaining its reduction settings."""
+        value, total = state["value"], state["sum"]
+        self._local_value = value.to(device=self.device, copy=True) if isinstance(value, Tensor) else value
+        self._local_n = float(state["n"])
+        self._scalar_batch_sum = float(state["batch_sum"])
+        self._local_sum = total.to(device=self.device, copy=True) if isinstance(total, Tensor) else total
+        self._local_count = float(state["count"])
+        self._tensor_template = torch.empty_like(self._local_sum) if isinstance(self._local_sum, Tensor) else None
+
     # Mutation
-    def update(self, value: float | int | Tensor, n: int = 1) -> None:
+    def update_total(self, total: float | Tensor, n: float) -> None:
+        """Add a scalar numerator and its weight, even when the local weight is zero."""
+        if not isfinite(n) or n < 0:
+            raise ValueError("weight must be finite and nonnegative")
+        if self._tensor_template is not None:
+            raise ValueError("AverageMeter cannot mix scalar and tensor values.")
+        if isinstance(total, Tensor):
+            if self.device is None:
+                self.device = total.device
+            total = float(total.detach().item())
+        self._local_value = total / n if n else nan
+        self._local_n = n
+        self._scalar_batch_sum = total
+        self._local_sum += total
+        self._local_count += n
+
+    def update(self, value: float | int | Tensor, n: float = 1) -> None:
         r"""
         Updates the average and current value in the meter.
 
@@ -172,8 +210,8 @@ class AverageMeter:
                     self._local_sum.add_(tensor_value * n)
             else:
                 self._local_value = value
-                if n > 0:
-                    self._local_sum += value * n
+                self._scalar_batch_sum = value * n if n > 0 else 0.0
+                self._local_sum += self._scalar_batch_sum
         self._local_n = n
         if n > 0:
             self._local_count += n
@@ -196,12 +234,7 @@ class AverageMeter:
         template = self._resolve_tensor_template(world_size, device)
         if template is not None:
             return self._tensor_batch(template)
-        synced_tensor = torch.tensor([0.0, float(self._local_n)], dtype=torch.float64, device=device)
-        if self._local_n > 0:
-            if isinstance(self._local_value, Tensor):
-                synced_tensor[0] = self._local_value.to(device=device, dtype=torch.float64) * self._local_n
-            else:
-                synced_tensor[0] = float(self._local_value) * self._local_n
+        synced_tensor = torch.tensor([self._scalar_batch_sum, self._local_n], dtype=torch.float64, device=device)
         dist.all_reduce(synced_tensor)
         total, count = synced_tensor.tolist()
         if count == 0:
@@ -242,7 +275,7 @@ class AverageMeter:
 
     # Public state accessors
     @property
-    def n(self) -> int:
+    def n(self) -> float:
         return self._local_n
 
     @property
@@ -250,7 +283,7 @@ class AverageMeter:
         return self._local_sum
 
     @property
-    def count(self) -> int:
+    def count(self) -> float:
         return self._local_count
 
     # Formatting helpers
@@ -288,7 +321,7 @@ class AverageMeter:
     def _distributed_tensor_reduction(
         self,
         tensor: Tensor | None,
-        count: int,
+        count: float,
         *,
         scale_by_count: bool,
         template: Tensor | None = None,
@@ -314,7 +347,7 @@ class AverageMeter:
         reduced[-1] = float(count)
         dist.all_reduce(reduced)
 
-        total_count = int(round(reduced[-1].item()))
+        total_count = reduced[-1].item()
         if total_count == 0:
             return torch.full(template.shape, float("nan"), dtype=torch.float64, device=device)
         return (reduced[:-1] / total_count).reshape(template.shape)
@@ -415,9 +448,19 @@ class AverageMeters(MetersBase):
 
     meter_cls = AverageMeter  # type: ignore[assignment]
 
+    def state_dict(self) -> dict[str, dict[str, float | Tensor]]:
+        """Snapshot the statistics of each local meter."""
+        return {name: meter.state_dict() for name, meter in self.all_items()}
+
+    def load_state_dict(self, state: Mapping[str, Mapping[str, float | Tensor]]) -> None:
+        """Restore local statistics without replacing registered metric functions."""
+        self.reset()
+        for name, values in state.items():
+            self[name].load_state_dict(values)
+
     # Aggregate state accessors
     @property
-    def n(self) -> RoundDict[str, int]:
+    def n(self) -> RoundDict[str, float]:
         return RoundDict({key: meter.n for key, meter in self.all_items()})
 
     @property
@@ -425,7 +468,7 @@ class AverageMeters(MetersBase):
         return RoundDict({key: meter.sum for key, meter in self.all_items()})
 
     @property
-    def count(self) -> RoundDict[str, int]:
+    def count(self) -> RoundDict[str, float]:
         return RoundDict({key: meter.count for key, meter in self.all_items()})
 
     # Public reductions
@@ -455,11 +498,7 @@ class AverageMeters(MetersBase):
         for name in scalar_sync_names:
             meter = self[name]
             offset = sync_indices[name] * 2
-            if meter._local_n > 0:
-                if isinstance(meter._local_value, Tensor):
-                    reduced[offset] = meter._local_value.to(device=device, dtype=torch.float64) * meter._local_n
-                else:
-                    reduced[offset] = float(meter._local_value) * meter._local_n
+            reduced[offset] = meter._scalar_batch_sum
             reduced[offset + 1] = float(meter._local_n)
 
         dist.all_reduce(reduced)

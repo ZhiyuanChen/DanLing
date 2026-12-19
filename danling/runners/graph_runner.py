@@ -30,22 +30,13 @@ from warnings import warn
 import torch
 from torch import nn
 
+from .loss import Loss, as_loss
 from .torch_runner import TorchRunner
 
-GraphTrainStepFn = Callable[[Any, Any, torch.Tensor], tuple[Any, torch.Tensor, tuple[Optional[torch.Tensor], ...]]]
-_ForwardLossFn = Callable[[Any, Any, torch.Tensor], tuple[Any, torch.Tensor, torch.Tensor]]
+GraphTrainStepFn = Callable[
+    [Any, Any, torch.Tensor], tuple[Any, Loss | torch.Tensor, tuple[Optional[torch.Tensor], ...] | None]
+]
 _GraphFn = TypeVar("_GraphFn", bound=Callable[..., Any])
-
-
-class _GraphTrainStep:
-    def __init__(self, forward_loss: _ForwardLossFn, params: Sequence[nn.Parameter]) -> None:
-        self.forward_loss = forward_loss
-        self.params = tuple(params)
-
-    def __call__(self, inputs: Any, target: Any, loss_scale: torch.Tensor):
-        pred, loss, scaled_loss = self.forward_loss(inputs, target, loss_scale)
-        grads = torch.autograd.grad(scaled_loss, self.params, allow_unused=True, materialize_grads=False)
-        return pred, loss, grads
 
 
 class GraphRunner(TorchRunner):
@@ -53,7 +44,7 @@ class GraphRunner(TorchRunner):
     Experimental runner that compiles the model and loss of a training micro-step.
 
     `GraphRunner` keeps `TorchRunner`'s outer loop, checkpointing, metrics,
-    optimizer stepping, and override surface. Native `torch.autograd.grad`
+    optimizer stepping, and override surface. Native `torch.autograd.backward`
     invokes the compiled backward when supported by the backend. The runner
     accumulates those gradients and delegates optimizer flushing to `TorchRunner.step()`.
     For the default step, `compile.fullgraph` applies to the model and loss callable.
@@ -110,13 +101,6 @@ class GraphRunner(TorchRunner):
             self.apply_fp8_module_policy_to_model_parts()
         if self.ema is not None:
             self.ema = self.ema.to(self.device)
-
-    def _split_train_batch(self, data: Any) -> tuple[Any, Any]:
-        if isinstance(data, Mapping):
-            return data["input"], data.get("target")
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            return data[0], data[1] if len(data) > 1 else None
-        return data, None
 
     def _model_artifact_signature(self) -> dict[str, Any]:
         if self.model is None:
@@ -261,26 +245,31 @@ class GraphRunner(TorchRunner):
         Override this when the default graph body is too narrow but the outer
         runner behavior should stay intact. The returned callable receives
         `(inputs, target, loss_scale)` and must return `(pred, loss, grads)`,
-        where `grads` lines up with `params`. A custom callable is passed to
-        `torch.compile` when compilation is enabled.
+        where `grads` lines up with `params`. Gradients correspond to the
+        returned scalar or, for a `Loss`, its numerator. Normalization is
+        applied once outside the graph, after the model determines the
+        observation layout. Return None for grads to let the runner
+        differentiate a connected objective at the window's scale.
         """
         if self.model is None:
             raise ValueError("cannot build graph train step: model is not initialized")
-        if self.criterion is None:
-            raise ValueError("cannot build graph train step: criterion is not initialized")
+        if not self.has_objective:
+            raise ValueError("cannot build graph train step without a criterion or compute_loss")
 
         model = self.model
-        criterion = self.criterion
+        objective = self.compute_loss
 
         def forward_loss(inputs: Any, target: Any, loss_scale: torch.Tensor):
             pred = model(**inputs) if isinstance(inputs, Mapping) else model(inputs)
-            loss = criterion(pred, target)
+            loss = objective(pred, target)
             if loss is None:
                 raise ValueError("cannot run train_step: criterion did not produce a loss")
-            scaled_loss = loss * loss_scale.to(device=loss.device, dtype=loss.dtype)
-            return pred, loss, scaled_loss
+            # Return only one differentiable output for AOTAutograd.
+            if isinstance(pred, torch.Tensor):
+                pred = pred.detach()
+            return pred, loss, None
 
-        return _GraphTrainStep(forward_loss, params)
+        return forward_loss
 
     def _compile_graph_train_step(self, fn: _GraphFn) -> _GraphFn:
         if not self.compiler.enabled:
@@ -298,11 +287,11 @@ class GraphRunner(TorchRunner):
     @cached_property
     def graph_train_step(self) -> GraphTrainStepFn:
         """Compiled or eager graph callable used by `train_step`."""
-        step = self.build_graph_train_step(self.graph_train_step_params)
-        if isinstance(step, _GraphTrainStep):
-            # Calling autograd.grad inside the trace can make Dynamo skip the entire step.
-            return _GraphTrainStep(self._compile_graph_train_step(step.forward_loss), step.params)
-        return self._compile_graph_train_step(step)
+        return self._compile_graph_train_step(self.build_graph_train_step(self.graph_train_step_params))
+
+    def _observe_scalar_step(self) -> bool:
+        # A graph step already returns its predictions alongside the loss.
+        return type(self).train_step is not GraphRunner.train_step
 
     def _accumulate_graph_gradients(
         self,
@@ -313,7 +302,9 @@ class GraphRunner(TorchRunner):
             if grad is None:
                 continue
             if parameter.grad is None:
-                parameter.grad = grad
+                # Functional VJPs can alias each other or expand a scalar.
+                # Each parameter needs its own writable accumulation buffer.
+                parameter.grad = grad.detach().clone()
             else:
                 parameter.grad.add_(grad)
 
@@ -327,15 +318,38 @@ class GraphRunner(TorchRunner):
         stay in the Python runner loop.
         """
         with self._train_batch(data) as data:
-            inputs, target = self._split_train_batch(data)
-            zero_weight = self._pending_loss_normalizer == 0
-            loss_scale = torch.tensor(float(self._loss_scale_for_backward()), dtype=torch.float64, device=self.device)
-            pred, loss, grads = self.graph_train_step(inputs, target, loss_scale)
-            skipped = zero_weight or (self.skip_nonfinite_loss and not bool(torch.isfinite(loss.detach()).all().item()))
+            inputs, target = self._split_batch(data)
+            unit = torch.ones((), dtype=torch.float64, device=self.device)
+            pred, loss, grads = self.graph_train_step(inputs, target, unit)
+            batch = self._current_batch
+            if batch is not None and batch.prediction is not None:
+                terms = as_loss(loss, self.criterion, batch.prediction, batch.target)
+            else:
+                terms = as_loss(loss, self.criterion, pred, target)
+            # Custom VJPs are taken against the supplied scalar or numerator.
+            scalar_weight = terms.denominator if not isinstance(loss, Loss) else None
+            terms, scale = self._resolve_loss(terms)
+            self._record_loss_weight(
+                terms.denominator, active=terms.active, unit=max(1.0, float(terms.denominator or 0))
+            )
+            skipped = not terms.active or (
+                self.skip_nonfinite_loss and not bool(torch.isfinite(terms.numerator).all().item())
+            )
             if not skipped:
-                self._accumulate_graph_gradients(self.graph_train_step_params, grads)
+                if grads is None:
+                    # Let native AccumulateGrad own dense and expanded VJPs.
+                    torch.autograd.backward(
+                        terms.numerator / self._accumulation_unit, inputs=self.graph_train_step_params
+                    )
+                else:
+                    scale *= float(scalar_weight if scalar_weight is not None else 1) / self._accumulation_unit
+                    if scale != 1:
+                        grads = tuple(None if grad is None else grad * scale for grad in grads)
+                    self._accumulate_graph_gradients(self.graph_train_step_params, grads)
+            elif batch is not None:
+                batch.result = Loss(terms.numerator.detach().new_zeros(()), terms.denominator, terms.active)
             self._save_graph_cache_artifacts()
             if not skipped and self.metrics is not None and pred is not None and target is not None:
                 self.metrics.update(pred, target)
             self.step()
-        return pred, loss.detach().new_zeros(()) if skipped else loss
+        return pred, terms.numerator.detach().new_zeros(()) if skipped else terms.value().detach()
