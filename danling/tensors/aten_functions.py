@@ -4086,7 +4086,9 @@ def _jagged_contract_matmul_meta(lhs: NestedTensor, rhs: NestedTensor) -> tuple[
     prefix_rank = rank - 2
     if _batch_size(lhs) != _batch_size(rhs) or lhs.batch_first != rhs.batch_first:
         return None
-    if lhs._varying_dims != (prefix_rank, prefix_rank + 1) or rhs._varying_dims != (prefix_rank,):
+    if lhs._varying_dims not in ((prefix_rank, prefix_rank + 1), (prefix_rank + 1, prefix_rank)):
+        return None
+    if rhs._varying_dims != (prefix_rank,):
         return None
     if lhs.values().dim() != rank - 1 or rhs.values().dim() != rank:
         return None
@@ -4190,6 +4192,8 @@ def _packed_jagged_contract_matmul(lhs: NestedTensor, rhs: NestedTensor) -> Nest
         query, key = _packed_pair_indices_for_square(rhs, lhs)
     else:
         query, key, _ = pair_indices
+    if lhs._varying_dims[0] > lhs._varying_dims[1]:
+        query, key = key, query
     values = _bmm_product_values(lhs.values(), rhs.values(), "contract", (query, key))
     return rhs._packed_like_unchecked(values)
 
@@ -6490,6 +6494,70 @@ def _baddbmm_scalars_vmap(info, in_dims, like, bias, empty, alpha, beta):
     return tuple(torch.stack(values) for values in zip(*outputs)), (0, 0)
 
 
+def _contraction_operands(left, right):
+    r"""Round autocast inputs before widening both the products and their adjoints."""
+    device = left.device.type
+    if device in ("cpu", "cuda") and torch.is_autocast_enabled(device):
+        floating = (torch.float16, torch.bfloat16, torch.float32)
+        if left.dtype in floating and right.dtype in floating:
+            dtype = torch.get_autocast_dtype(device)
+            left, right = left.to(dtype), right.to(dtype)
+    if left.dtype != right.dtype:
+        raise RuntimeError("bmm operands must have the same dtype")
+    dtype = left.dtype
+    if dtype == torch.bool:
+        raise RuntimeError("bmm is not implemented for Bool")
+    if dtype in (torch.float16, torch.bfloat16):
+        # Convert before gathering repeated rows so index_select backward also
+        # accumulates in FP32. A cast after the gather could overflow the VJP.
+        left, right = left.float(), right.float()
+    return left, right, dtype
+
+
+def _square_groups(source, *others):
+    r"""Group packed positions by matrix order without padding to the largest sample."""
+    operands = (source, *others)
+    if any(x.dim() != 3 or len(x.ragged_dims) != 2 for x in operands):
+        return None
+    shapes = source._element_shapes
+    if shapes is None:
+        if _is_compiling() or _is_fake_tensor(source._physical_shape):
+            return None
+        shapes = source._physical_shape.tolist()
+    groups = {}
+    offset = 0
+    for rows, columns in shapes:
+        if rows != columns:
+            return None
+        groups.setdefault(rows, []).append(offset)
+        offset += rows * columns
+    for other in others:
+        if source.batch_first != other.batch_first or not _same_batch_meta(source, other):
+            return None
+        if not _graph_meta_equal(source._physical_shape, other._physical_shape, "matrix sizes must match"):
+            return None
+    indices = []
+    for size, starts in groups.items():
+        base = torch.tensor(starts, dtype=torch.long, device=source.device)
+        local = torch.arange(size * size, device=source.device).reshape(size, size)
+        rows = base[:, None, None] + local
+        # A transpose may swap the logical axes without moving packed rows.
+        for operand in operands:
+            indices.append(rows if operand.ragged_dims == (0, 1) else rows.transpose(-1, -2))
+    return tuple(indices)
+
+
+def _square_matrix_values(operation, groups, *operands):
+    r"""Apply a shape-preserving operation in equal-size batches, then restore packed order."""
+    width = len(operands)
+    results = []
+    for start in range(0, len(groups), width):
+        matrices = [value[groups[start + i]] for i, value in enumerate(operands)]
+        results.append(operation(*matrices).reshape(-1))
+    order = torch.cat([group.reshape(-1) for group in groups[::width]])
+    return results[0].new_empty(operands[0].shape).scatter(0, order, torch.cat(results))
+
+
 def _bmm_product_values(left, right, kind, extra, shape=None, column_packed=False):
     r"""Run the selected packed numerical kernel without rebuilding Tensor subclasses."""
     if kind == "rows":
@@ -6498,10 +6566,15 @@ def _bmm_product_values(left, right, kind, extra, shape=None, column_packed=Fals
         values = _bmm_weighted_rows(right, left, *extra)
     elif kind == "outer":
         query, key = extra
-        values = (left[query] * right[key]).sum(-1)
+        left, right, dtype = _contraction_operands(left, right)
+        values = (left[query] * right[key]).sum(-1, dtype=left.dtype).to(dtype)
     elif kind == "contract":
         query, key = extra
-        values = torch.zeros_like(right).index_add(0, query, left.unsqueeze(-1) * right.index_select(0, key))
+        left, right, dtype = _contraction_operands(left, right)
+        products = left.unsqueeze(-1) * right.index_select(0, key)
+        values = torch.zeros_like(right).index_add(0, query, products).to(dtype)
+    elif kind == "square":
+        values = _square_matrix_values(torch.bmm, extra, left, right)
     else:
         values = torch.bmm(left, right)
         if shape is not None:
@@ -6716,6 +6789,9 @@ def baddbmm(func, args, kwargs):
 
 
 def _bmm_jagged_plan(lhs, rhs):
+    groups = _square_groups(lhs, rhs)
+    if groups:
+        return "square", lhs.values(), rhs.values(), groups, lhs._packed_like_unchecked
     meta = _jagged_outer_matmul_meta(lhs, rhs)
     if meta is not None:
         prefix_rank, _ = meta
@@ -6753,6 +6829,8 @@ def _bmm_jagged_plan(lhs, rhs):
             query, key = _packed_pair_indices_for_square(rhs, lhs)
         else:
             query, key, _ = pair_indices
+        if lhs._varying_dims[0] > lhs._varying_dims[1]:
+            query, key = key, query
         return "contract", lhs.values(), rhs.values(), (query, key), rhs._packed_like_unchecked
     return None
 
@@ -6884,6 +6962,39 @@ def diagonal(func, args, kwargs, *, native=True):
         element_shapes=element_shapes,
         preserve_ragged_offsets=True,
     )
+    if not native:
+        return result
+    dim1, dim2 = _normalize_dim(dim1, source.dim()), _normalize_dim(dim2, source.dim())
+    strides = source.stride()
+    diagonal_stride = strides[dim1] + strides[dim2]
+    kept = tuple(stride for axis, stride in enumerate(strides) if axis not in (dim1, dim2))
+    shift = abs(offset) * strides[dim2 if offset >= 0 else dim1] if suffix[0] else 0
+    return _native_alias_result(
+        func,
+        args,
+        kwargs,
+        result,
+        view_ops=(("diagonal", (offset, dim1, dim2)),),
+        logical_strides=(*kept, diagonal_stride),
+        logical_offset=source.storage_offset() + shift,
+    )
+
+
+@NestedTensorAtenRegistry.implement(aten.diagonal_backward.default)
+def diagonal_backward(func, args, kwargs):
+    r"""Restore packed dimensions from the original view, including permuted static axes."""
+    from .nested_tensor import _NATIVE_VIEW_CONTEXT, _view_reference
+
+    node = torch._C._current_autograd_node()
+    if node is None or _NATIVE_VIEW_CONTEXT not in node.metadata:
+        raise NotImplementedError("NestedTensor diagonal backward needs the original sample layout")
+    context = node.metadata[_NATIVE_VIEW_CONTEXT]
+    grad, _, offset, dim1, dim2 = args
+    source = _view_reference(context)
+    values = _expand_nested_as_values(_view_reference(context, True), grad)
+    axes = tuple(_physical_to_values_dim(source, _translate_dim(source, dim)) for dim in (dim1, dim2))
+    output = func(values, source._packed_values.shape, offset, *axes)
+    return source._packed_like_unchecked(output)
 
 
 @NestedTensorAtenRegistry.implement(aten._linalg_check_errors.default)
@@ -6980,39 +7091,6 @@ def linalg_qr(func, args, kwargs):
             element_shapes=r_element_shapes,
         ),
     )
-    if not native:
-        return result
-    dim1, dim2 = _normalize_dim(dim1, source.dim()), _normalize_dim(dim2, source.dim())
-    strides = source.stride()
-    diagonal_stride = strides[dim1] + strides[dim2]
-    kept = tuple(stride for axis, stride in enumerate(strides) if axis not in (dim1, dim2))
-    shift = abs(offset) * strides[dim2 if offset >= 0 else dim1] if suffix[0] else 0
-    return _native_alias_result(
-        func,
-        args,
-        kwargs,
-        result,
-        view_ops=(("diagonal", (offset, dim1, dim2)),),
-        logical_strides=(*kept, diagonal_stride),
-        logical_offset=source.storage_offset() + shift,
-    )
-
-
-@NestedTensorAtenRegistry.implement(aten.diagonal_backward.default)
-def diagonal_backward(func, args, kwargs):
-    r"""Restore packed dimensions from the original view, including permuted static axes."""
-    from .nested_tensor import _NATIVE_VIEW_CONTEXT, _view_reference
-
-    node = torch._C._current_autograd_node()
-    if node is None or _NATIVE_VIEW_CONTEXT not in node.metadata:
-        raise NotImplementedError("NestedTensor diagonal backward needs the original sample layout")
-    context = node.metadata[_NATIVE_VIEW_CONTEXT]
-    grad, _, offset, dim1, dim2 = args
-    source = _view_reference(context)
-    values = _expand_nested_as_values(_view_reference(context, True), grad)
-    axes = tuple(_physical_to_values_dim(source, _translate_dim(source, dim)) for dim in (dim1, dim2))
-    output = func(values, source._packed_values.shape, offset, *axes)
-    return source._packed_like_unchecked(output)
 
 
 @NestedTensorAtenRegistry.implement(aten.linalg_solve.default)

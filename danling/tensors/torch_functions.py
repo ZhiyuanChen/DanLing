@@ -4004,6 +4004,40 @@ def einsum(equation, *operands):
         "...i,...ij->...j",
     }:
         lhs, rhs = operands
+        # With one shared operand einsum broadcasts singleton contracted
+        # axes and preserves any leading axes named only by the dense term.
+        terms = normalized_equation.split("->")[0]
+        if len(nt_indices) == 1 and ref.dim() == 3:
+            names = terms.split(",")
+            if ref.ragged_dims == (ref_idx,) and len(names[ref_idx].removeprefix("...")) == 2:
+                dense = operands[1 - ref_idx]
+                rank = len(names[1 - ref_idx].removeprefix("..."))
+                if terms.count("...") == 2 and dense.dim() == rank + 1:
+                    # Preserve tiled bmm for ordinary matrix products. Replicating
+                    # a full projection matrix for every row can be prohibitive.
+                    if (
+                        rank == 2
+                        and dense.size(0) == _batch_size(ref)
+                        and ref.values().size(1) != 1
+                        and dense.size(-2 + ref_idx) == ref.values().size(1)
+                    ):
+                        return torch.matmul(lhs, rhs)
+                    # Both ellipses carry the batch. Read the dense operand
+                    # at the owner of each packed row or column.
+                    if dense.size(0) != 1:
+                        torch._check(dense.size(0) == _batch_size(ref), lambda: "einsum batch dimensions must match")
+                        dense = dense.index_select(0, ref.packed_batch_indices(device=dense.device))
+                    if ref_idx == 0:
+                        values = torch.einsum("xi,xi->x" if rank == 1 else "xi,xij->xj", ref.values(), dense)
+                    else:
+                        values = torch.einsum("xi,xi->x" if rank == 1 else "xij,xj->xi", dense, ref.values())
+                elif ref_idx == 0:
+                    values = torch.einsum(normalized_equation, lhs.values(), rhs)
+                    if values.dim() > 1:
+                        values = values.movedim(-2, 0)
+                else:
+                    values = torch.einsum(normalized_equation, lhs, rhs.values().transpose(0, 1)).movedim(-1, 0)
+                return _einsum_projection(ref, values)
         return torch.matmul(lhs, rhs)
 
     if _is_compiling():
@@ -4351,9 +4385,30 @@ def _einsum_blqp_blyq_to_blyp(lhs, rhs):
     return lhs.packed_with_static_tail(values)
 
 
+def _einsum_projection(source, values):
+    r"""Restore leading output axes before the retained ragged row or column."""
+    from .aten_functions import _packed_with_shape
+
+    if source.ragged_dims == (0,) and values.dim() > 1:
+        prefix, suffix = tuple(values.shape[1:-1]), (values.shape[-1],)
+    else:
+        prefix, suffix = tuple(values.shape[1:]), ()
+    shape, packed_sizes, element_shapes = source._shape_meta_from_components(
+        prefix=prefix, keep_dims=source.ragged_dims, suffix=suffix
+    )
+    return _packed_with_shape(
+        source,
+        values,
+        shape,
+        source._logical_shape_from_components(prefix=prefix, keep_dims=source.ragged_dims, suffix=suffix),
+        permutation=(len(prefix), *range(len(prefix)), *range(len(prefix) + 1, values.dim())),
+        packed_sizes=packed_sizes,
+        element_shapes=element_shapes,
+    )
+
+
 def _einsum_bls_hso_to_bhlo(hidden_states, weight):
     r"""Packed fast path for ``bls,hso->bhlo`` projection-style equations."""
-    from .aten_functions import _packed_with_shape
     from .nested_tensor import NestedTensor
 
     if not isinstance(hidden_states, NestedTensor) or not isinstance(weight, Tensor):
@@ -4365,28 +4420,13 @@ def _einsum_bls_hso_to_bhlo(hidden_states, weight):
     if hidden_states.values().shape[-1] != weight.shape[1]:
         return None
 
-    heads = int(weight.shape[0])
-    output_dim = int(weight.shape[2])
-    projection_weight = weight.permute(0, 2, 1).reshape(heads * output_dim, weight.shape[1])
-    projected = torch.matmul(hidden_states.values(), projection_weight.transpose(0, 1))
-    new_values = projected.reshape(hidden_states.values().shape[0], heads, output_dim)
-    new_shape, packed_sizes, element_shapes = hidden_states._shape_meta_from_components(
-        prefix=(heads,), keep_dims=(0,), suffix=(output_dim,)
-    )
-    return _packed_with_shape(
-        hidden_states,
-        new_values,
-        new_shape,
-        hidden_states._logical_shape_from_components(prefix=(heads,), keep_dims=(0,), suffix=(output_dim,)),
-        permutation=(1, 0, 2),
-        packed_sizes=packed_sizes,
-        element_shapes=element_shapes,
-    )
+    new_values = torch.einsum("ls,hso->lho", hidden_states.values(), weight)
+    return _einsum_projection(hidden_states, new_values)
 
 
 def _einsum_bhk_bhlk_to_bhl(query_states, key_states):
     r"""Packed fast path for global-query scores over ragged sequence keys."""
-    from .aten_functions import _packed_with_shape
+    from .aten_functions import _contraction_operands, _packed_with_shape
     from .nested_tensor import NestedTensor
 
     if not isinstance(query_states, Tensor) or isinstance(query_states, NestedTensor):
@@ -4399,12 +4439,19 @@ def _einsum_bhk_bhlk_to_bhl(query_states, key_states):
         return None
     if query_states.shape[0] != _batch_size(key_states):
         return None
-    if query_states.shape[1] != key_states.values().shape[1] or query_states.shape[2] != key_states.values().shape[2]:
+    keys = key_states._logical_static_order(key_states.values())
+    if query_states.shape[1:] != keys.shape[1:]:
         return None
 
-    batch_idx = key_states.packed_batch_indices(device=key_states.values().device)
-    query_values = query_states.index_select(0, batch_idx)
-    new_values = (query_values * key_states.values()).sum(dim=-1)
+    batch_idx = key_states.packed_batch_indices(device=keys.device)
+    if keys.shape[-1] == 1:
+        # A singleton einsum contraction is a pointwise product, including
+        # its native promotion and autocast behavior.
+        new_values = query_states[..., 0].index_select(0, batch_idx) * keys[..., 0]
+    else:
+        queries, keys, dtype = _contraction_operands(query_states, keys)
+        products = queries.index_select(0, batch_idx) * keys
+        new_values = products.sum(dim=-1, dtype=products.dtype).to(dtype)
     new_shape, packed_sizes, element_shapes = key_states._shape_meta_from_components(keep_dims=(0, 1))
     return _packed_with_shape(
         key_states,
@@ -4419,7 +4466,7 @@ def _einsum_bhk_bhlk_to_bhl(query_states, key_states):
 
 def _einsum_bhl_bhlv_to_bhv(attention_probs, value_states):
     r"""Packed fast path for reducing ragged sequence values into per-batch global context."""
-    from .aten_functions import _offsets_match_identity_if_fake, _packed_with_shape
+    from .aten_functions import _contraction_operands, _offsets_match_identity_if_fake, _packed_with_shape
     from .nested_tensor import NestedTensor
 
     if not isinstance(attention_probs, NestedTensor) or not isinstance(value_states, NestedTensor):
@@ -4435,7 +4482,8 @@ def _einsum_bhl_bhlv_to_bhv(attention_probs, value_states):
         return None
     if attention_probs._varying_dims != (1,) or value_states._varying_dims != (1,):
         return None
-    if attention_probs.values().shape[1] != value_states.values().shape[1]:
+    values = value_states._logical_static_order(value_states.values())
+    if attention_probs.values().shape[1] != values.shape[1]:
         return None
     if (
         attention_probs._packed_sizes is not None
@@ -4445,11 +4493,16 @@ def _einsum_bhl_bhlv_to_bhv(attention_probs, value_states):
         return None
 
     batch_idx = attention_probs.packed_batch_indices(device=attention_probs.values().device)
-    weighted_values = attention_probs.values().unsqueeze(-1) * value_states.values()
+    weights = attention_probs.values()
+    if attention_probs._max_physical_dims()[1] == 1:
+        dtype = torch.result_type(weights, values)
+    else:
+        weights, values, dtype = _contraction_operands(weights, values)
+    weighted_values = weights.unsqueeze(-1) * values
     heads = int(weighted_values.shape[1])
     value_dim = int(weighted_values.shape[2])
     context = weighted_values.new_zeros((batch_size, heads, value_dim))
-    context = context.index_add(0, batch_idx, weighted_values)
+    context = context.index_add(0, batch_idx, weighted_values).to(dtype)
 
     new_offsets = (
         torch.arange(
@@ -4542,10 +4595,24 @@ def inner(input, other, *, out=None):
     return torch.inner(input, other)
 
 
+def _matrix_unary(input, operation, *args, **kwargs):
+    r"""Keep dense matrix derivatives on values, before ATen flattens the batch."""
+    from .aten_functions import _canonical_static_layout, _has_static_matrix_axes, _square_groups, _square_matrix_values
+
+    if _has_static_matrix_axes(input):
+        source = _canonical_static_layout(input)
+        return source._packed_like_unchecked(operation(source.values(), *args, **kwargs))
+    groups = _square_groups(input)
+    if groups:
+        values = _square_matrix_values(lambda x: operation(x, *args, **kwargs), groups, input.values())
+        return input._packed_like_unchecked(values)
+    return operation(input, *args, **kwargs)
+
+
 @NestedTensorFuncRegistry.implement(torch.inverse)
 def inverse(input):
     r"""Apply [torch.inverse][] to each element of a NestedTensor."""
-    return torch.ops.aten.inverse.default(input)
+    return _matrix_unary(input, torch.ops.aten.inverse.default)
 
 
 def _packed_cross(input: NestedTensor, other: NestedTensor, dim: int) -> NestedTensor:
@@ -4599,7 +4666,7 @@ def linalg_cross(input: NestedTensor, other: NestedTensor, *, dim: int = -1, out
 @NestedTensorFuncRegistry.implement(torch.linalg.cholesky)
 def linalg_cholesky(input, *, upper=False):
     r"""Apply [torch.linalg.cholesky][] to each element of a NestedTensor."""
-    return torch.ops.aten.linalg_cholesky.default(input, upper=upper)
+    return _matrix_unary(input, torch.ops.aten.linalg_cholesky.default, upper=upper)
 
 
 @NestedTensorFuncRegistry.implement(torch.linalg.det)
@@ -4618,13 +4685,15 @@ def linalg_eigh(input, UPLO="L"):
 
     Returns a tuple of two NestedTensors ``(eigenvalues, eigenvectors)``.
     """
-    return torch.ops.aten.linalg_eigh.default(input, UPLO=UPLO)
+    from .aten_functions import linalg_eigh as _aten_eigh
+
+    return _aten_eigh(torch.ops.aten.linalg_eigh.default, (input,), {"UPLO": UPLO})
 
 
 @NestedTensorFuncRegistry.implement(torch.linalg.inv)
 def linalg_inv(input):
     r"""Apply [torch.linalg.inv][] to each element of a NestedTensor."""
-    return torch.ops.aten.linalg_inv.default(input)
+    return _matrix_unary(input, torch.ops.aten.linalg_inv.default)
 
 
 @NestedTensorFuncRegistry.implement(torch.linalg.norm)
@@ -4736,7 +4805,9 @@ def linalg_qr(input, mode="reduced"):
 
     Returns a tuple of two NestedTensors ``(Q, R)``.
     """
-    return torch.ops.aten.linalg_qr.default(input, mode=mode)
+    from .aten_functions import linalg_qr as _aten_qr
+
+    return _aten_qr(torch.ops.aten.linalg_qr.default, (input,), {"mode": mode})
 
 
 @NestedTensorFuncRegistry.implement(torch.linalg.solve)
@@ -4746,10 +4817,23 @@ def linalg_solve(input, B):
 
     ``input`` is the coefficient matrix A, ``B`` is the right-hand side.
     """
+    from .aten_functions import _canonical_static_layout, _has_static_matrix_axes, _square_groups, _square_matrix_values
+    from .aten_functions import linalg_solve as _aten_solve
     from .nested_tensor import NestedTensor
 
-    if isinstance(B, NestedTensor):
+    if isinstance(input, NestedTensor) and isinstance(B, NestedTensor):
         _validate_pairwise_batch_length(input, B, op_name="linalg.solve", lhs_name="input", rhs_name="B")
+        if _has_static_matrix_axes(input) and _has_static_matrix_axes(B):
+            left, right = _canonical_static_layout(input), _canonical_static_layout(B)
+            if left._has_same_structure(right):
+                return _aten_solve(torch.ops.aten.linalg_solve.default, (left, right), {})
+        groups = _square_groups(input, B)
+        if groups:
+            values = _square_matrix_values(torch.linalg.solve, groups, input.values(), B.values())
+            return input._packed_like_unchecked(values)
+        if not input.batch_first and not B.batch_first:
+            result = torch.ops.aten.linalg_solve.default(input.transpose(0, 1), B.transpose(0, 1))
+            return result.transpose(0, 1)
     return torch.ops.aten.linalg_solve.default(input, B)
 
 
@@ -4760,7 +4844,9 @@ def linalg_svd(input, full_matrices=True):
 
     Returns a tuple of three NestedTensors ``(U, S, Vh)``.
     """
-    return torch.ops.aten.linalg_svd.default(input, full_matrices=full_matrices)
+    from .aten_functions import linalg_svd as _aten_svd
+
+    return _aten_svd(torch.ops.aten.linalg_svd.default, (input,), {"full_matrices": full_matrices})
 
 
 @NestedTensorFuncRegistry.implement(torch.matmul)
@@ -4795,9 +4881,14 @@ def matmul(input, other, *, out=None):
         raise NotImplementedError("torch.matmul(..., out=...) is not supported for NestedTensor.")
 
     if isinstance(input, NestedTensor) or isinstance(other, NestedTensor):
-        from .aten_functions import _matmul_has_packed_path
+        from .aten_functions import _matmul_has_packed_path, _square_groups, _square_matrix_values
         from .aten_functions import matmul as _aten_matmul
 
+        if isinstance(input, NestedTensor) and isinstance(other, NestedTensor):
+            groups = _square_groups(input, other)
+            if groups:
+                values = _square_matrix_values(torch.bmm, groups, input.values(), other.values())
+                return input._packed_like_unchecked(values)
         if _matmul_has_packed_path(input, other):
             return _aten_matmul(torch.ops.aten.matmul.default, (input, other), {})
 
@@ -4830,19 +4921,19 @@ def matmul(input, other, *, out=None):
     return NestedTensor((torch.matmul(x, y) for x, y in pairs), **reference._meta())
 
 
+@NestedTensorFuncRegistry.implement(torch.linalg.matrix_exp, compile_safe=True)
 @NestedTensorFuncRegistry.implement(torch.matrix_exp)
 def matrix_exp(input):
     r"""Apply [torch.matrix_exp][] via aten fastpaths when possible."""
-    return torch.ops.aten.matrix_exp.default(input)
+    return _matrix_unary(input, torch.ops.aten.matrix_exp.default)
 
 
+@NestedTensorFuncRegistry.implement(torch.linalg.matrix_power, compile_safe=True)
 @NestedTensorFuncRegistry.implement(torch.matrix_power)
 def matrix_power(input, n):
     r"""Apply [torch.matrix_power][] to each element of a NestedTensor."""
-    if input.values().dim() > 2:
-        from .aten_functions import matrix_power as _aten_matrix_power
-
-        return _aten_matrix_power(torch.ops.aten.matrix_power.default, (input, n), {})
+    if input.values().dim() > 2 or (input.dim() == 3 and len(input.ragged_dims) == 2):
+        return _matrix_unary(input, torch.ops.aten.matrix_power.default, n)
     # Eager aten.matrix_power decomposes before our intended dispatch boundary, so
     # the explicit per-element wrapper is still the stable public path here.
     if _is_compiling():
