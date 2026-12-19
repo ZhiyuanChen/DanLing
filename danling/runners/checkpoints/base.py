@@ -623,6 +623,8 @@ class CheckpointManager(ABC):
         import torch  # pylint: disable=C0415
 
         if torch.is_tensor(payload):
+            if not payload.is_floating_point():
+                return payload
             try:
                 return payload.to(dtype=dtype)
             except Exception:  # pragma: no cover - dtype cast support depends on tensor/storage implementations.

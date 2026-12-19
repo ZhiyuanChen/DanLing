@@ -187,7 +187,7 @@ class CheckpointConfig(chanfig.Config):
         dedicated_async_process_group: Use a dedicated process group for async DCP I/O.
         async_process_group_backend: Backend for that process group.
         dataloader_checkpoint: Per-replica dataloader checkpoint policy.
-        export_dtype: Optional dtype cast for model-only checkpoint export.
+        export_dtype: Optional dtype cast for floating-point tensors in model-only exports.
     """
 
     enabled: bool = True
