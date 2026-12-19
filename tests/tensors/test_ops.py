@@ -34,6 +34,40 @@ NT = NestedTensor
 
 class TestEmptySpatial:
 
+    @pytest.mark.parametrize("operation", [F.layer_norm, F.rms_norm])
+    def test_empty_normalized_tail(self, device, operation):
+        parts = [torch.randn(4, n, device=device, requires_grad=True) for n in (3, 8)]
+        source = NT(parts, batch_first=False, ragged_dims=(1, 0))[:, :0]
+        weight = torch.randn(8, device=device, requires_grad=True)
+        output = operation(source, (8,), weight)
+        torch.testing.assert_close(output.tensor, source.tensor)
+        leaves = [*parts, weight]
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), leaves), tuple(torch.zeros_like(t) for t in leaves)
+        )
+
+    @pytest.mark.parametrize("batch_first", [True, False])
+    @pytest.mark.parametrize(
+        "operation,args",
+        [
+            (F.interpolate, ((7, 3),)),
+            (F.adaptive_avg_pool2d, ((2, 3),)),
+            (F.lp_pool2d, (2, 2)),
+            (F.channel_shuffle, (2,)),
+            (F.pixel_shuffle, (2,)),
+            (F.pixel_unshuffle, (2,)),
+        ],
+    )
+    def test_empty_geometry(self, device, batch_first, operation, args):
+        parts = [torch.randn(4, n, 6, device=device, requires_grad=True) for n in (4, 8)]
+        source = NT(parts, batch_first=batch_first).transpose(-1, -2)
+        output = operation(source[:0] if batch_first else source[:, :0], *args)
+        expected = operation(parts[-1].mT[None].contiguous(), *args)[:0]
+        torch.testing.assert_close(output.tensor, expected if batch_first else expected.transpose(0, 1))
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), parts), tuple(torch.zeros_like(part) for part in parts)
+        )
+
     @pytest.mark.parametrize("operation,rank", [(F.conv1d, 1), (F.conv2d, 2), (F.conv3d, 3), (F.conv_transpose2d, 2)])
     def test_convolution(self, device, operation, rank):
         parts = [torch.randn(2, *((n,) * rank), device=device, requires_grad=True) for n in (5, 9)]
@@ -61,6 +95,12 @@ class TestEmptySpatial:
         torch.testing.assert_close(output.tensor, expected.movedim(0, batch_axis))
         torch.testing.assert_close(indices.tensor, positions.movedim(0, batch_axis))
         torch.testing.assert_close(F.avg_pool2d(source, 2).tensor, F.avg_pool2d(dense, 2).movedim(0, batch_axis))
+        restored = F.max_unpool2d(output, indices, 2)
+        torch.testing.assert_close(restored.tensor, F.max_unpool2d(expected, positions, 2).movedim(0, batch_axis))
+        adaptive, indices = F.adaptive_max_pool2d(source, 3, return_indices=True)
+        expected, positions = F.adaptive_max_pool2d(dense, 3, return_indices=True)
+        torch.testing.assert_close(adaptive.tensor, expected.movedim(0, batch_axis))
+        torch.testing.assert_close(indices.tensor, positions.movedim(0, batch_axis))
         torch.testing.assert_close(
             torch.autograd.grad(output.values().sum(), parts), tuple(torch.zeros_like(part) for part in parts)
         )
