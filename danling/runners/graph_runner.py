@@ -31,6 +31,7 @@ import torch
 from torch import nn
 
 from .loss import Loss, as_loss
+from .mixins.fp8 import normalize_precision_name
 from .torch_runner import TorchRunner
 
 GraphTrainStepFn = Callable[
@@ -75,7 +76,7 @@ class GraphRunner(TorchRunner):
             )
         if self.distributed:
             raise NotImplementedError("GraphRunner does not yet support distributed execution")
-        if self._normalized_precision_name(self.precision) in {"fp16", "float16", "half"}:
+        if normalize_precision_name(self.precision) in {"fp16", "float16", "half"}:
             raise ValueError("GraphRunner does not support runner-owned fp16 gradient scaling; use bf16 or override")
         memory_policy = self.config.compile.get("memory_policy")
         if memory_policy is not None and str(memory_policy).strip().lower() != "default":

@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 
+from .config import FsdpConfig
 from .utils import get_precision
 
 
@@ -34,45 +35,6 @@ def normalize_policy_dtype(dtype: object) -> object:
     if normalized in {"float", "float32", "fp32"}:
         return torch.float32
     return get_precision(normalized)
-
-
-def build_mixed_precision_policy(
-    *,
-    policy: object,
-    mixed_precision_policy_cls: type | None,
-    label: str,
-) -> object | None:
-    if policy is None:
-        return None
-    if mixed_precision_policy_cls is not None and isinstance(policy, mixed_precision_policy_cls):
-        return policy
-    if not isinstance(policy, Mapping):
-        raise ValueError(f"{label} must be a mapping or MixedPrecisionPolicy instance")
-    if mixed_precision_policy_cls is None:
-        raise RuntimeError(f"cannot build {label}: MixedPrecisionPolicy is unavailable")
-
-    policy_kwargs = dict(policy)
-    for key in ("param_dtype", "reduce_dtype", "output_dtype"):
-        if key in policy_kwargs:
-            policy_kwargs[key] = normalize_policy_dtype(policy_kwargs[key])
-    return mixed_precision_policy_cls(**policy_kwargs)
-
-
-def build_offload_policy(
-    *,
-    policy: object,
-    cpu_offload_policy_cls: type | None,
-    label: str,
-) -> object | None:
-    if policy is None:
-        return None
-    if cpu_offload_policy_cls is not None and isinstance(policy, cpu_offload_policy_cls):
-        return policy
-    if not isinstance(policy, Mapping):
-        raise ValueError(f"{label} must be a mapping or CPUOffloadPolicy instance")
-    if cpu_offload_policy_cls is None:
-        raise RuntimeError(f"cannot build {label}: CPUOffloadPolicy is unavailable")
-    return cpu_offload_policy_cls(**dict(policy))
 
 
 def normalize_reshard_after_forward(policy: object, *, pipeline_enabled: bool) -> object:
@@ -100,27 +62,21 @@ def build_fsdp2_kwargs(
     mesh: object,
     mixed_precision_policy: object | None,
     offload_policy: object | None,
-    config_name: str,
-    supported_keys: set[str],
-    support_hint: str,
     pipeline_enabled: bool = False,
 ) -> dict[str, Any]:
-    unsupported = sorted(key for key in config.keys() if key not in supported_keys)
+    supported = FsdpConfig.__annotations__.keys()
+    unsupported = sorted(config.keys() - supported)
     if unsupported:
-        unsupported_text = ", ".join(unsupported)
         raise ValueError(
-            f"unsupported {config_name} configuration for FSDP2: "
-            f"{unsupported_text}. Use FSDP2 keys such as {support_hint}."
+            f"unsupported fsdp configuration for FSDP2: {', '.join(unsupported)}. "
+            f"Supported keys: {', '.join(supported)}."
         )
-
-    reshard_after_forward = normalize_reshard_after_forward(
-        config.get("reshard_after_forward"),
-        pipeline_enabled=pipeline_enabled,
-    )
 
     fsdp_kwargs: dict[str, Any] = {
         "mesh": mesh,
-        "reshard_after_forward": reshard_after_forward,
+        "reshard_after_forward": normalize_reshard_after_forward(
+            config.get("reshard_after_forward"), pipeline_enabled=pipeline_enabled
+        ),
     }
 
     shard_placement_fn = config.get("shard_placement_fn")

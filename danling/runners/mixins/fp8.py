@@ -36,18 +36,13 @@ def normalize_precision_name(precision: str | None) -> str:
 
 
 def is_fp8_precision(precision: str | None) -> bool:
-    normalized = normalize_precision_name(precision)
+    normalized = normalize_precision_name(precision).replace("float8", "fp8")
     return normalized in {
         "fp8",
-        "float8",
         "fp8_e4m3",
         "fp8_e4m3fn",
         "fp8_e4m3fnuz",
         "fp8_e5m2",
-        "float8_e4m3",
-        "float8_e4m3fn",
-        "float8_e4m3fnuz",
-        "float8_e5m2",
     }
 
 
@@ -76,11 +71,8 @@ class Fp8Mixin:
 
     def should_enable_fp8(self) -> bool:
         fp8_cfg = self.config.get("fp8")
-        if isinstance(fp8_cfg, Mapping) and "enabled" in fp8_cfg:
-            enabled = fp8_cfg.get("enabled")
-            if enabled is not None:
-                return bool(enabled)
-        return is_fp8_precision(self.config.get("precision"))
+        enabled = fp8_cfg.get("enabled") if isinstance(fp8_cfg, Mapping) else None
+        return is_fp8_precision(self.config.get("precision")) if enabled is None else bool(enabled)
 
     def build_fp8_recipe(self) -> Any | None:
         fp8_cfg = self.config.get("fp8")
@@ -111,34 +103,31 @@ class Fp8Mixin:
                 )
                 return None
 
-            recipe_ctor = getattr(te_recipe, recipe_cls, None)
-            if recipe_ctor is None:
-                raise ValueError(f"Unknown FP8 recipe class: {recipe_cls!r}")
-            return recipe_ctor(**dict(recipe_kwargs))
+            name = recipe_cls
+            recipe_cls = getattr(te_recipe, name, None)
+            if recipe_cls is None:
+                raise ValueError(f"Unknown FP8 recipe class: {name!r}")
 
-        if callable(recipe_cls):
-            return recipe_cls(**dict(recipe_kwargs))
-
-        raise ValueError("config.fp8.recipe_cls must be a callable or recipe class name")
+        if not callable(recipe_cls):
+            raise ValueError("config.fp8.recipe_cls must be a callable or recipe class name")
+        return recipe_cls(**recipe_kwargs)
 
     def apply_fp8_module_policy_to_model_parts(self) -> None:
-        model_parts = list(self.model_parts or [])
-        if not model_parts:
-            if self.model is None:
-                return
-            transformed = self.apply_fp8_module_policy(self.model, recipe=self._fp8_recipe)
-            self.model = self.model if transformed is None else transformed
+        if self.model_parts:
+            parts = list(self.model_parts)
+        elif self.model is not None:
+            parts = [self.model]
+        else:
             return
-
-        transformed_parts: list[nn.Module] = []
-        for module in model_parts:
+        for index, module in enumerate(parts):
             transformed = self.apply_fp8_module_policy(module, recipe=self._fp8_recipe)
-            transformed_parts.append(module if transformed is None else transformed)
+            if transformed is not None:
+                parts[index] = transformed
+        if self.model_parts:
+            self.model_parts = parts
+        self.model = parts[0]
 
-        self.model_parts = transformed_parts
-        self.model = self.model_parts[0]
-
-    def apply_fp8_module_policy(self, module: nn.Module, *, recipe: Any | None = None) -> nn.Module:
+    def apply_fp8_module_policy(self, module: nn.Module, *, recipe: Any | None = None) -> nn.Module | None:
         return module
 
     @contextmanager

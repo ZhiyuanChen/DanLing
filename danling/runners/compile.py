@@ -36,18 +36,6 @@ def _call_module(module: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
     return module._call_impl(*args, **kwargs)
 
 
-def _independent_module_group_call() -> Any:
-    r"""Return one code-object-local module call while preserving ``nn.Module`` semantics."""
-
-    return FunctionType(
-        _call_module.__code__.replace(),
-        _call_module.__globals__,
-        _call_module.__name__,
-        _call_module.__defaults__,
-        _call_module.__closure__,
-    )
-
-
 class Compiler:
     """Small policy object for runner-owned `torch.compile` decisions."""
 
@@ -81,9 +69,7 @@ class Compiler:
         return hashlib.sha1(encoded).hexdigest()
 
     def compile(self, obj: Any) -> Any:
-        if obj is None:
-            return None
-        if not self.enabled:
+        if obj is None or not self.enabled:
             return obj
         if not hasattr(torch, "compile"):
             raise RuntimeError("torch.compile is not available in this PyTorch build")
@@ -102,8 +88,6 @@ class Compiler:
         modules = tuple(modules)
         if not self.enabled or not modules:
             return modules
-        if not hasattr(torch, "compile"):
-            raise RuntimeError("torch.compile is not available in this PyTorch build")
         if len({id(module) for module in modules}) != len(modules):
             raise ValueError("a compile group cannot contain the same module twice")
         if any(module._compiled_call_impl is not None for module in modules):
@@ -116,25 +100,22 @@ class Compiler:
         # independent frame without relying on version-specific compile kwargs.
         # Calling ``_call_impl`` (rather than ``forward``) preserves hooks and the
         # rest of ``nn.Module.__call__`` semantics.
-        compiled_call = self.ddp_optimizer()(torch.compile(_independent_module_group_call(), **self.kwargs))
+        group_call = FunctionType(_call_module.__code__.replace(), _call_module.__globals__)
+        compiled_call = self.compile(group_call)
         for module in modules:
             module._compiled_call_impl = partial(compiled_call, module)
         return modules
 
     @contextmanager
     def ddp_optimizer(self):
-        if not self.enabled:
-            yield
-            return
-
         optimize_ddp = self.config.get("optimize_ddp", "ddp_optimizer")
-        if optimize_ddp is None:
+        if not self.enabled or optimize_ddp is None:
             yield
             return
 
         dynamo = getattr(torch, "_dynamo", None)
         dynamo_config = getattr(dynamo, "config", None)
-        if dynamo_config is None or not hasattr(dynamo_config, "optimize_ddp"):
+        if not hasattr(dynamo_config, "optimize_ddp"):
             yield
             return
 
