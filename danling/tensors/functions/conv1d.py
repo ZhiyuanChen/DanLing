@@ -26,7 +26,7 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
-from ..ops import _check_execution_guard, _ExecutionGuardKind, _is_compiling, _per_element_unsupported
+from ..ops import _check_execution_guard, _empty_spatial, _ExecutionGuardKind, _is_compiling, _per_element_unsupported
 from ._convolution import _has_static_input_channels
 
 if TYPE_CHECKING:
@@ -321,9 +321,11 @@ def _per_element_conv1d(input: NestedTensor, *args, _fn=None, **kwargs) -> Neste
     _check_execution_guard(_ExecutionGuardKind.STORAGE_MAP, "_per_element_conv1d")
     _per_element_unsupported(input, "conv1d")
     cls = type(input)
-    if len(input) == 0:
-        return cls([], **input._meta(include_dtype=True))
     conv1d = F.conv1d if _fn is None else _fn
+    if len(input) == 0:
+        if input._permutation:
+            return _empty_spatial(input, conv1d, *args, **kwargs)
+        return cls([], **input._meta(include_dtype=True))
     with torch._C.DisableTorchFunctionSubclass():
         results = [conv1d(t, *args, **kwargs) for t in input._storage]
     return cls(results, **input._meta())

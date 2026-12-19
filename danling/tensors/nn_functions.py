@@ -74,6 +74,7 @@ from .ops import (
     _check_execution_guard,
     _compile_unsupported,
     _concat_apply_same_shape,
+    _empty_spatial,
     _ensure_nested_input,
     _ExecutionGuardKind,
     _is_compiling,
@@ -3412,6 +3413,8 @@ def _per_element_handler(input, *args, _fn=None, **kwargs):
     _per_element_unsupported(input, getattr(_fn, "__name__", "per-element operator"))
     cls = type(input)
     if len(input) == 0:
+        if input._permutation and _fn in (F.conv3d, F.conv_transpose3d):
+            return _empty_spatial(input, _fn, *args, **kwargs)
         return cls([], **input._meta(include_dtype=True))
     elements = input._storage
     with torch._C.DisableTorchFunctionSubclass():
@@ -3629,6 +3632,9 @@ def _make_loss_handler(n_tensor_args):
 
 def _pool_indices_handler(input, *args, _fn=None, **kwargs):
     r"""Handler for pool ops returning (output, indices)."""
+    max_pools = (F.max_pool1d_with_indices, F.max_pool2d_with_indices, F.max_pool3d_with_indices)
+    if len(input) == 0 and input._permutation and _fn in max_pools:
+        return _empty_spatial(input, _fn, *args, **kwargs)
     return _map_storage_pair(input, _fn, *args, **kwargs)
 
 

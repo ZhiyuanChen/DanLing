@@ -32,6 +32,39 @@ from danling.tensors import NestedTensor
 NT = NestedTensor
 
 
+class TestEmptySpatial:
+
+    @pytest.mark.parametrize("operation,rank", [(F.conv1d, 1), (F.conv2d, 2), (F.conv3d, 3), (F.conv_transpose2d, 2)])
+    def test_convolution(self, device, operation, rank):
+        parts = [torch.randn(2, *((n,) * rank), device=device, requires_grad=True) for n in (5, 9)]
+        source = NT(parts, ragged_dims=tuple(range(1, rank + 1)))[:0]
+        channels = (2, 4) if operation is F.conv_transpose2d else (4, 2)
+        weight = torch.randn(*channels, *((3,) * rank), device=device, requires_grad=True)
+        bias = torch.randn(4, device=device, requires_grad=True)
+        output = operation(source, weight, bias, stride=2)
+        expected = operation(torch.empty(source.shape, device=device), weight, bias, stride=2)
+        torch.testing.assert_close(output.tensor, expected)
+        leaves = (*parts, weight, bias)
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), leaves), tuple(torch.zeros_like(leaf) for leaf in leaves)
+        )
+
+    @pytest.mark.parametrize("batch_first", [True, False])
+    def test_pooling(self, device, batch_first):
+        parts = [torch.randn(2, n, n, device=device, requires_grad=True) for n in (5, 9)]
+        source = NT(parts, batch_first=batch_first, ragged_dims=(1, 2))[:0]
+        output, indices = F.max_pool2d(source, 2, return_indices=True)
+        dense = torch.empty(0, 2, 9, 9, device=device)
+        expected, positions = F.max_pool2d(dense, 2, return_indices=True)
+        batch_axis = 0 if batch_first else 1
+        torch.testing.assert_close(output.tensor, expected.movedim(0, batch_axis))
+        torch.testing.assert_close(indices.tensor, positions.movedim(0, batch_axis))
+        torch.testing.assert_close(F.avg_pool2d(source, 2).tensor, F.avg_pool2d(dense, 2).movedim(0, batch_axis))
+        torch.testing.assert_close(
+            torch.autograd.grad(output.values().sum(), parts), tuple(torch.zeros_like(part) for part in parts)
+        )
+
+
 class TestDropoutValidation:
 
     def test_dropout_probability_error_types(self):

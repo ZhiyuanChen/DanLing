@@ -2824,6 +2824,40 @@ def _stack_or_nest(values: Sequence, input: NestedTensor):
     return type(input)(values, **input._meta())
 
 
+def _empty_spatial(input: NestedTensor, fn: Callable, *args, **kwargs):
+    r"""Run the native zero-batch kernel so output geometry, dtype and gradients follow PyTorch."""
+    from torch.nn import functional as F
+
+    from .aten_functions import _packed_with_shape
+
+    shape = input._max_physical_dims()
+    if fn in (F.conv1d, F.conv_transpose1d, F.avg_pool1d, F.max_pool1d, F.max_pool1d_with_indices):
+        rank = 1
+    elif fn in (F.conv2d, F.conv_transpose2d, F.avg_pool2d, F.max_pool2d, F.max_pool2d_with_indices):
+        rank = 2
+    else:
+        rank = 3
+    # Each sample may itself include a leading batch dimension.
+    prefix = shape[:1] if len(shape) == rank + 2 else ()
+    dense = input.values().reshape(0, *shape[len(prefix) :])
+
+    def rebuild(tensor):
+        dimensions = (*prefix, *tensor.shape[1:])
+        values = tensor.reshape(0, *(dimensions[axis] for axis in input._static_dims))
+        return _packed_with_shape(
+            input,
+            values,
+            input._physical_shape,
+            input._logical_shape_from_physical_dims(dimensions),
+            permutation=input._permutation,
+            packed_sizes=(),
+            element_shapes=(),
+        )
+
+    result = fn(dense, *args, **kwargs)
+    return tuple(rebuild(item) for item in result) if isinstance(result, tuple) else rebuild(result)
+
+
 @torch._dynamo.disable
 def _map_storage_serial(input: NestedTensor, fn):
     r"""Apply fn to each element in storage serially."""
