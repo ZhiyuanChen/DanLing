@@ -25,14 +25,11 @@ from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
-_torchft_spec = importlib.util.find_spec("torchft")
-if _torchft_spec is not None:
+has_torchft = importlib.util.find_spec("torchft") is not None
+if has_torchft:
     import torchft as torchft
-
-    has_torchft = True
 else:
     torchft = None
-    has_torchft = False
 
 
 class FaultTolerance:
@@ -51,7 +48,7 @@ class FaultTolerance:
         self._max_nonfinite_steps = int(runner.config.get("ft.max_consecutive_nonfinite_steps", 10))
 
         config = runner.config.get("ft")
-        if not config or not bool(config.get("enabled", False)):
+        if not config or not config.get("enabled", False):
             return
 
         if config.get("use_async_quorum", False):
@@ -59,7 +56,7 @@ class FaultTolerance:
                 "DanLing requires synchronous TorchFT quorum to restore state before selecting data"
             )
 
-        if not has_torchft or torchft is None:
+        if torchft is None:
             raise ImportError("torchft is not installed. Install `torchft-nightly` to enable config.ft.enabled.")
 
         process_group = str(config.get("process_group", "gloo")).strip().lower()
@@ -73,11 +70,11 @@ class FaultTolerance:
 
         if process_group_timeout_seconds <= 0:
             raise ValueError(
-                "config.ft.process_group_timeout_seconds must be positive, " f"got {process_group_timeout_seconds}"
+                f"config.ft.process_group_timeout_seconds must be positive, got {process_group_timeout_seconds}"
             )
         if self.group_size <= 0:
             raise ValueError(f"config.ft.group_size must be a positive integer, got {self.group_size}")
-        if self.replica_id < 0 or self.replica_id >= self.group_size:
+        if not 0 <= self.replica_id < self.group_size:
             raise ValueError(f"config.ft.replica_id must be in [0, {self.group_size - 1}], got {self.replica_id}")
         if min_replica_size <= 0:
             raise ValueError(f"config.ft.min_replica_size must be a positive integer, got {min_replica_size}")
@@ -113,9 +110,7 @@ class FaultTolerance:
 
     @property
     def replicate_process_group(self) -> Any | None:
-        if self.enabled:
-            return self._replicate_process_group
-        return None
+        return self._replicate_process_group
 
     def data_parallel_info(self, degree: int, rank: int) -> tuple[int, int]:
         if not self.enabled:

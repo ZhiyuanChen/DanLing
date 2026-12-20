@@ -43,16 +43,12 @@ class RunnerSupervisor:
         self.runner = runner
         self._signal_handlers: dict[int, Any] = {}
         self._termination_signal: int | None = None
-        self._termination_request_count = 0
 
-        self._gc_managed = False
-        self._gc_was_enabled: bool | None = None
+        self._restore_automatic_gc = False
         self._gc_last_collection: dict[str, int] = {}
         self._gc_interval_value: int | None = None
         self._gc_generation_value: int = 1
-        self._gc_disable_automatic = True
 
-        self._heartbeat_enabled = False
         self._heartbeat_interval_seconds: float | None = None
         self._heartbeat_dir = "heartbeats"
         self._heartbeat_last_progress_time = time.time()
@@ -63,9 +59,7 @@ class RunnerSupervisor:
 
     def init_heartbeat(self) -> None:
         config = self.runner.config.get("heartbeat")
-        if not isinstance(config, Mapping):
-            return
-        if not bool(config.get("enabled", False)):
+        if not isinstance(config, Mapping) or not config.get("enabled", False):
             return
 
         interval_seconds = float(config.get("interval_seconds", 60.0))
@@ -73,7 +67,6 @@ class RunnerSupervisor:
             raise ValueError(f"heartbeat.interval_seconds must be a positive number, got {interval_seconds}")
 
         heartbeat_dir = os.fsdecode(config.get("dir", "heartbeats"))
-        self._heartbeat_enabled = True
         self._heartbeat_interval_seconds = interval_seconds
         self._heartbeat_dir = heartbeat_dir
         self._heartbeat_last_progress_time = time.time()
@@ -121,7 +114,7 @@ class RunnerSupervisor:
         return FlatDict(payload)
 
     def write_heartbeat(self, *, status: str = "running", event: str | None = None) -> None:
-        if not self._heartbeat_enabled:
+        if self._heartbeat_interval_seconds is None:
             return
 
         path = os.path.join(self.runner.workspace.dir, self._heartbeat_dir, f"rank-{self.runner.rank:05d}.json")
@@ -156,13 +149,13 @@ class RunnerSupervisor:
         self._heartbeat_thread = thread
 
     def mark_heartbeat_progress(self) -> None:
-        if not self._heartbeat_enabled:
+        if self._heartbeat_interval_seconds is None:
             return
         with self._heartbeat_lock:
             self._heartbeat_last_progress_time = time.time()
 
     def stop_heartbeat(self, *, status: str = "closed", event: str | None = None) -> None:
-        if not self._heartbeat_enabled:
+        if self._heartbeat_interval_seconds is None:
             return
         self._heartbeat_stop_event.set()
         thread = self._heartbeat_thread
@@ -170,10 +163,8 @@ class RunnerSupervisor:
             thread.join(timeout=1.0)
         self._heartbeat_thread = None
         self.write_heartbeat(status=status, event=event)
-        self._heartbeat_enabled = False
         self._heartbeat_interval_seconds = None
         self._heartbeat_dir = "heartbeats"
-        self._heartbeat_stop_event.clear()
         self._heartbeat_warned = False
 
     def init_garbage_collection(self) -> None:
@@ -188,12 +179,10 @@ class RunnerSupervisor:
             raise ValueError(f"gc.generation must be one of 0, 1, or 2, got {generation}")
         self._gc_interval_value = interval
         self._gc_generation_value = generation
-        self._gc_disable_automatic = bool(self.runner.config.get("gc.disable_automatic", True))
-        self._gc_managed = True
         self._gc_last_collection.clear()
-        self._gc_was_enabled = python_gc.isenabled()
-        if self._gc_disable_automatic and self._gc_was_enabled:
+        if self.runner.config.get("gc.disable_automatic", True) and python_gc.isenabled():
             python_gc.disable()
+            self._restore_automatic_gc = True
         self.run_gc_collection(scope="startup", progress=0)
 
     def run_gc_collection(self, *, scope: str, progress: int) -> None:
@@ -213,16 +202,12 @@ class RunnerSupervisor:
         return True
 
     def restore_gc(self) -> None:
-        if not self._gc_managed:
-            return
-        if self._gc_disable_automatic and self._gc_was_enabled:
+        if self._restore_automatic_gc:
             python_gc.enable()
-        self._gc_managed = False
-        self._gc_was_enabled = None
+            self._restore_automatic_gc = False
         self._gc_last_collection.clear()
         self._gc_interval_value = None
         self._gc_generation_value = 1
-        self._gc_disable_automatic = True
 
     def init_signal_handlers(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -247,10 +232,9 @@ class RunnerSupervisor:
 
     def request_shutdown(self, signum: int, frame: Any) -> None:
         del frame
-        self._termination_signal = int(signum)
-        self._termination_request_count += 1
-        if self._termination_request_count > 1:
+        if self._termination_signal is not None:
             raise SystemExit(128 + int(signum))
+        self._termination_signal = int(signum)
 
     def maybe_handle_termination_signal(self) -> None:
         signum = self._termination_signal
@@ -263,7 +247,6 @@ class RunnerSupervisor:
         if signum is None:
             return
         self._termination_signal = signum
-        self._termination_request_count = max(self._termination_request_count, 1)
 
         try:
             signal_name = signal.Signals(signum).name

@@ -185,6 +185,13 @@ def _emit_training_log() -> tuple[_TelemetryRunner, RecordingLoopTelemetry, dict
 
 class TestLoopTelemetryAggregation:
 
+    def test_mixed_batch_counts(self) -> None:
+        telemetry = LoopTelemetry(_TelemetryRunner(), start_time=0.0)
+        data = {"label": torch.zeros(2), "inputs": ["text", NestedTensor([torch.ones(3), torch.ones(1)])]}
+        telemetry.observe(iteration=0, data=data, current_time=1.0)
+        result = telemetry.finalize_result({}, elapsed_seconds=1.0)
+        assert result == {"time": 1.0, "tokens_per_s": 4.0}
+
     def test_merge_result_adds_known_rates(self) -> None:
         telemetry = LoopTelemetry(_TelemetryRunner(), start_time=0.0)
         result: dict[str, float] = {}
