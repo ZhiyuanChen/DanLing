@@ -193,6 +193,15 @@ def test_reads_config_from_dcp_directory(tmp_path: Path, use_bytes: bool) -> Non
     assert config.seed == 123
 
 
+def test_dcp_config_alias(tmp_path: Path) -> None:
+    target = tmp_path / "epoch"
+    target.mkdir()
+    RunnerConfig(ema={"enabled": True}).yaml(target / "runner.yaml")
+    (tmp_path / "latest.pointer").write_text(target.name)
+
+    assert BaseRunner.read_config(tmp_path / "latest").ema.enabled
+
+
 def test_rejects_dcp_directory_without_config(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="missing 'runner.yaml'"):
         BaseRunner.read_config(tmp_path)

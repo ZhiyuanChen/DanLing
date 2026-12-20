@@ -1145,6 +1145,36 @@ class TestTorchRunnerCheckpointInterop:
         assert config["name"] == "dcp-config-test"
         assert config.get("ckpt.backend") == "dcp"
 
+    @pytest.mark.parametrize("backend,suffix", [("file", ".pth"), ("dcp", ".pointer")])
+    def test_ema_checkpoint(self, runner_factory, backend, suffix):
+        runner = runner_factory(
+            {
+                "device": "cpu",
+                "ckpt": {"backend": backend, "async_mode": "disabled"},
+                "ema": {"enabled": True, "warmup": True, "update_every": 2},
+            },
+            runner_type=TinyTorchRunner,
+        )
+        root = Path(runner.workspace.checkpoint_dir)
+        batch = (torch.ones(1, 4), torch.zeros(1, 2))
+        runner.train_step(batch)
+        runner.train_step(batch)
+        runner.save_checkpoint(force=True)
+        runner.save_model_checkpoint()
+        shadow = copy.deepcopy(runner.ema.module.state_dict())
+
+        runner.train_step(batch)
+        expected = copy.deepcopy(runner.ema.state_dict())
+        runner.load_checkpoint(root / f"latest{suffix}")
+        runner.train_step(batch)
+        torch.testing.assert_close(runner.ema.state_dict(), expected)
+
+        for name in ("latest", "model"):
+            runner.load_pretrained(root / f"{name}{suffix}")
+            torch.testing.assert_close(runner.model.state_dict(), shadow)
+            torch.testing.assert_close(runner.ema.module.state_dict(), shadow)
+            assert runner.ema.n_averaged.item() == 0
+
     def test_mapping_checkpoint_restore(self) -> None:
         runner = TinyTorchRunner({"logging.enabled": False})
         try:
@@ -1722,40 +1752,26 @@ class TestTorchRunnerOptimization:
         finally:
             runner.close()
 
-    def test_eval_only_ema(self) -> None:
-        runner = TinyTorchRunner({"logging.enabled": False})
-        runner.ema = nn.Identity()
-        try:
-            assert runner.model is not None
-            for parameter in runner.model.parameters():
-                parameter.grad = torch.ones_like(parameter)
+    @pytest.mark.parametrize("warmup", [False, True])
+    def test_ema_updates(self, runner_factory, warmup):
+        runner = runner_factory(
+            {
+                "device": "cpu",
+                "skip_nonfinite_grad": True,
+                "ema": {"enabled": True, "decay": 0.9, "warmup": warmup, "update_every": 2},
+            },
+            runner_type=TinyTorchRunner,
+        )
+        weight = runner.model.weight
+        before = weight.detach().clone()
+        for grad in (1.0, float("inf"), 1.0, 1.0):
+            weight.grad = torch.full_like(weight, grad)
+            runner.optimizer_step()
 
-            assert runner.optimizer_step() is True
-
-            assert runner.train_state.global_step == 1
-        finally:
-            runner.close()
-
-    def test_invalid_ema_update(self) -> None:
-        class BadEma(nn.Module):
-            update = "not callable"
-
-        runner = TinyTorchRunner({"logging.enabled": False})
-        runner.ema = BadEma()
-        try:
-            assert runner.model is not None
-            initial_parameters = [parameter.detach().clone() for parameter in runner.model.parameters()]
-            for parameter in runner.model.parameters():
-                parameter.grad = torch.ones_like(parameter)
-
-            with pytest.raises(TypeError, match="not callable"):
-                runner.optimizer_step()
-
-            assert runner.train_state.global_step == 0
-            for parameter, initial in zip(runner.model.parameters(), initial_parameters):
-                torch.testing.assert_close(parameter, initial)
-        finally:
-            runner.close()
+        # Samples at committed steps 1 and 3. SGD subtracts 0.1 per step.
+        decay = 1 - 3 ** (-2 / 3) if warmup else 0.9
+        assert runner.ema.n_averaged.item() == 2
+        torch.testing.assert_close(runner.ema.module.weight, before - 0.1 - 0.2 * (1 - decay))
 
     def test_clipped_gradient_norm(self) -> None:
         runner = TinyTorchRunner({"logging.enabled": False, "max_grad_norm": 1.0})
@@ -2286,23 +2302,12 @@ class TestTorchRunnerEpochExecution:
         finally:
             runner.close()
 
-    def test_model_and_ema_mode(self) -> None:
-        runner = TinyTorchRunner({"logging.enabled": False})
-        model = nn.Identity()
-        ema = nn.Identity()
-        runner.model = model
-        runner.ema = ema
-
-        try:
-            runner.mode = "evaluate"
-            assert model.training is False
-            assert ema.training is False
-
-            runner.mode = "train"
-            assert model.training is True
-            assert ema.training is True
-        finally:
-            runner.close()
+    def test_model_and_ema_mode(self, runner_factory):
+        runner = runner_factory({"ema.enabled": True}, runner_type=TinyTorchRunner)
+        runner.mode = "evaluate"
+        assert not runner.model.training and not runner.ema.training
+        runner.mode = "train"
+        assert runner.model.training and runner.ema.training
 
     def test_evaluate_epoch_supports_unsized_loader(self) -> None:
         runner = StreamingEpochRunner({"logging.enabled": False, "logging.interval": 1024})
@@ -2355,9 +2360,9 @@ class TestTorchRunnerLoopResultStability:
             runner.model = nn.Sequential(runner.model, nn.Dropout())
             runner.model.train()
             runner.model[0].eval()
-            runner.ema = copy.deepcopy(runner.model)
+            runner.ema = torch.optim.swa_utils.AveragedModel(runner.model)
             runner.ema.eval()
-            runner.ema[0].train()
+            runner.ema.module[0].train()
             flags = [(module, module.training) for model in (runner.model, runner.ema) for module in model.modules()]
             collector = Collector()
             runner.metrics = runner.train_metrics = runner.evaluate_metrics = collector

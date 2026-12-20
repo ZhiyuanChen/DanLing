@@ -433,7 +433,7 @@ class ParallelRunner(TorchRunner):
         `parallelize_model`, applies FP8 policy and optional activation
         checkpointing, compiles each part, optionally wraps parts with FSDP2,
         binds pipeline schedule modules, installs TorchFT all-reduce hooks for
-        FSDP, and moves EMA to device.
+        FSDP, and binds the local pipeline stages.
 
         !!! danger "Do not"
             - Build the optimizer before this hook; optimizer parameters must
@@ -442,6 +442,8 @@ class ParallelRunner(TorchRunner):
             - Replace `self.model_parts` without keeping `self.model` aligned
               to the first local part.
         """
+        if self.config.ema.enabled and (self.pipeline_degree > 1 or self.pipeline_schedule is not None):
+            raise NotImplementedError("EMA requires a single model and cannot update a pipeline schedule")
         if self.fsdp_enabled:
             self._check_fsdp_prerequisites()
         build_schedule = self._partition_pipeline_model()
@@ -477,8 +479,6 @@ class ParallelRunner(TorchRunner):
 
         if self.fsdp_enabled:
             self._apply_fault_tolerance_all_reduce_hook()
-        if self.ema is not None:
-            self.ema = self.ema.to(self.device)
 
     def compile_model(self, model: nn.Module) -> nn.Module:
         """Keep DDP visible to the pipeline schedule that owns gradient reduction."""

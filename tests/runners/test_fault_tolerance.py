@@ -175,16 +175,11 @@ def test_healing_replans_split(tmp_path) -> None:
 
 
 def test_rejected_quorum_preserves_update_state(tmp_path) -> None:
-    class EmaRunner(TinyFaultToleranceRunner):
-        def update_ema(self):
-            self.ema.load_state_dict(self.model.state_dict())
-
-    runner = EmaRunner({"logging.enabled": False, "workspace.dir": str(tmp_path)})
+    runner = TinyFaultToleranceRunner({"logging.enabled": False, "workspace.dir": str(tmp_path), "ema.enabled": True})
     manager = _QuorumManager([False, True])
     runner.fault_tolerance._manager = manager
     runner.scheduler = optim.lr_scheduler.StepLR(runner.optimizer, step_size=1, gamma=0.5)
     runner._bind_optimizer_container()
-    runner.ema = deepcopy(runner.model)
     ema_before = deepcopy(runner.ema.state_dict())
     inputs, targets = torch.ones(2, 4), torch.zeros(2, 2)
     before = [parameter.detach().clone() for parameter in runner.model.parameters()]
@@ -199,7 +194,7 @@ def test_rejected_quorum_preserves_update_state(tmp_path) -> None:
         runner.train_step((inputs, targets))
         assert runner.train_state.global_step == 1
         assert runner.scheduler.last_epoch == 1
-        torch.testing.assert_close(runner.ema.state_dict(), runner.model.state_dict())
+        torch.testing.assert_close(runner.ema.module.state_dict(), runner.model.state_dict())
         assert any(
             not torch.equal(parameter, expected) for parameter, expected in zip(runner.model.parameters(), before)
         )

@@ -128,6 +128,32 @@ model-only loading can start a new run with the new schedule.
 `score.mode` accepts `min` or `max`. Leaving it unset preserves the existing
 rule: minimize `loss`, maximize other metric names.
 
+## Exponential moving average
+
+Set `ema.enabled` to use PyTorch's `AveragedModel` for evaluation, inference
+and model-only exports. EMA is off by default. The other settings below show
+the DanLing defaults.
+
+```yaml
+ema:
+  enabled: true
+  decay: 0.9999
+  warmup: false
+  update_every: 1
+  use_buffers: false
+```
+
+The first successful optimizer step copies the model. With `update_every: 8`,
+subsequent updates occur at steps 9, 17 and so on. Accumulation microbatches
+and skipped updates do not advance the schedule. With warmup, the decay at
+optimizer step `s` is `min(decay, 1 - s ** (-2/3))`. PyTorch copies buffers
+from the online model at each update unless `use_buffers` enables averaging.
+
+Full checkpoints include the online model, averaged weights and averaging
+counter. Resume with the same EMA settings. Loading pretrained weights starts
+a new average from the imported weights. Pipeline schedules bind their own
+training stages and currently do not support EMA.
+
 ## Loss reduction and clipping
 
 A criterion can return a scalar or a `danling.runners.Loss`. The runner adds

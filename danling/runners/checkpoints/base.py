@@ -577,9 +577,15 @@ class CheckpointManager(ABC):
         return progress if interval > 0 and progress > 0 and progress % interval == 0 else None
 
     @staticmethod
-    def _to_model_only_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    def model_only_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         keys = ("model", "model_parts", "module", "parallel", "fsdp")
-        return {key: payload[key] for key in keys if key in payload} or dict(payload)
+        result = {key: payload[key] for key in keys if key in payload}
+        if payload.get("ema") is not None:
+            # AveragedModel saves its counter alongside the wrapped module.
+            result["model"] = {
+                key.removeprefix("module."): value for key, value in payload["ema"].items() if key.startswith("module.")
+            }
+        return result or dict(payload)
 
     @staticmethod
     def _resolve_export_dtype(dtype_name: str):
@@ -636,7 +642,7 @@ class CheckpointManager(ABC):
         if not isinstance(payload, Mapping):
             raise ValueError(f"runner.state_dict() must return a mapping, got {type(payload).__name__}")
 
-        model_only_payload = self._to_model_only_payload(payload)
+        model_only_payload = self.model_only_payload(payload)
 
         export_dtype_name = self.runner.config.get("ckpt.export_dtype")
         if export_dtype_name is None:
