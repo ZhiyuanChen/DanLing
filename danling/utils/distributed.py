@@ -29,5 +29,5 @@ def get_world_size(group: dist.ProcessGroup | None = None) -> int:
     if dist.is_available():
         if dist.is_initialized():
             return dist.get_world_size(group)
-        warn("Distributed process group is not initialized, returning 1")
+        warn("Distributed process group is not initialized, returning 1", stacklevel=2)
     return 1
