@@ -2448,6 +2448,21 @@ class TestFlattenUnflatten:
         with pytest.raises(RuntimeError, match="same number"):
             operation(wrong, reference)
 
+    def test_rectangular_sample_boundaries(self, device):
+        parts = tuple(torch.randn(2, 3, 8, device=device, requires_grad=True) for _ in range(2))
+        source = NT(parts, ragged_dims=())
+        heads = source.unflatten(-1, (2, 4))
+        torch.testing.assert_close(heads.unbind(), tuple(part.unflatten(-1, (2, 4)) for part in parts))
+        merged = heads.transpose(-3, -2).flatten(-2)
+        assert merged.ragged_dims == ()
+        expected = tuple(part.unflatten(-1, (2, 4)).transpose(-3, -2).flatten(-2) for part in parts)
+        torch.testing.assert_close(merged.unbind(), expected)
+        gradients = tuple(torch.randn_like(part) for part in expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(merged.unbind(), parts, gradients),
+            torch.autograd.grad(expected, parts, gradients),
+        )
+
     def test_flatten_and_unflatten_round_trip(self):
         nt = NT(
             [
