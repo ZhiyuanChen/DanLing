@@ -44,7 +44,7 @@
       
       
       <link rel="icon" href="../assets/images/logo.ico">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -74,7 +74,7 @@
     
       <link rel="stylesheet" href="../assets/css/extra.css">
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
   
@@ -83,7 +83,7 @@
   
   
 
-<script id="__analytics">function __md_analytics(){function e(){dataLayer.push(arguments)}window.dataLayer=window.dataLayer||[],e("js",new Date),e("config","G-RE7EKZ9T8D"),document.addEventListener("DOMContentLoaded",(function(){document.forms.search&&document.forms.search.query.addEventListener("blur",(function(){this.value&&e("event","search",{search_term:this.value})}));document$.subscribe((function(){var t=document.forms.feedback;if(void 0!==t)for(var a of t.querySelectorAll("[type=submit]"))a.addEventListener("click",(function(a){a.preventDefault();var n=document.location.pathname,d=this.getAttribute("data-md-value");e("event","feedback",{page:n,data:d}),t.firstElementChild.disabled=!0;var r=t.querySelector(".md-feedback__note [data-md-value='"+d+"']");r&&(r.hidden=!1)})),t.hidden=!1})),location$.subscribe((function(t){e("config","G-RE7EKZ9T8D",{page_path:t.pathname})}))}));var t=document.createElement("script");t.async=!0,t.src="https://www.googletagmanager.com/gtag/js?id=G-RE7EKZ9T8D",document.getElementById("__analytics").insertAdjacentElement("afterEnd",t)}</script>
+<script id="__analytics">function __md_analytics(){function e(){dataLayer.push(arguments)}window.dataLayer=window.dataLayer||[],e("js",new Date),e("config","G-RE7EKZ9T8D"),document.addEventListener("DOMContentLoaded",function(){document.forms.search&&document.forms.search.query.addEventListener("blur",function(){this.value&&e("event","search",{search_term:this.value})});document$.subscribe(function(){var t=document.forms.feedback;if(void 0!==t)for(var a of t.querySelectorAll("[type=submit]"))a.addEventListener("click",function(a){a.preventDefault();var n=document.location.pathname,d=this.getAttribute("data-md-value");e("event","feedback",{page:n,data:d}),t.firstElementChild.disabled=!0;var r=t.querySelector(".md-feedback__note [data-md-value='"+d+"']");r&&(r.hidden=!1)}),t.hidden=!1}),location$.subscribe(function(t){e("config","G-RE7EKZ9T8D",{page_path:t.pathname})})});var t=document.createElement("script");t.async=!0,t.src="https://www.googletagmanager.com/gtag/js?id=G-RE7EKZ9T8D",document.getElementById("__analytics").insertAdjacentElement("afterEnd",t)}</script>
   
     <script>if("undefined"!=typeof __md_analytics){var consent=__md_get("__consent");consent&&consent.analytics&&__md_analytics()}</script>
   
@@ -1393,6 +1393,9 @@ The design is exact-by-default while keeping a lighter streaming path available 
 <li>Computes values from shared <a class="autorefs autorefs-internal" title="&lt;code class=&quot;doc-symbol doc-symbol-heading doc-symbol-class&quot;&gt;&lt;/code&gt;            &lt;span class=&quot;doc doc-object-name doc-class-name&quot;&gt;MetricState&lt;/span&gt;" href="metrics/#danling.metrics.MetricState"><code>MetricState</code></a>.</li>
 <li><code>bat</code> synchronizes the current-step exact state: reduced current-step confusion matrices when sufficient, gathered current-step <code>preds/targets</code> otherwise.</li>
 <li>Performs distributed synchronization lazily in <code>average()</code>.</li>
+<li>Binary metrics infer the score scale across each reduction. If any valid score
+    falls outside <code>[0, 1]</code>, all scores in that reduction are treated as logits.
+    For logits that may stay entirely in range, apply <code>sigmoid()</code> before updating.</li>
 <li>In distributed exact mode, descriptors that require <code>preds/targets</code> gather full artifacts on <code>average()</code>, so this path is best reserved for eval/reporting rather than hot training-loop logging.</li>
 <li><a class="autorefs autorefs-internal" title="&lt;code class=&quot;doc-symbol doc-symbol-heading doc-symbol-class&quot;&gt;&lt;/code&gt;            &lt;span class=&quot;doc doc-object-name doc-class-name&quot;&gt;StreamMetrics&lt;/span&gt;" href="metrics/#danling.metrics.StreamMetrics"><code>StreamMetrics</code></a></li>
 <li>Computes streaming scores online and tracks running averages.</li>
@@ -1430,6 +1433,32 @@ The design is exact-by-default while keeping a lighter streaming path available 
 <span class="nb">print</span><span class="p">(</span><span class="n">metrics</span><span class="o">.</span><span class="n">val</span><span class="p">)</span>  <span class="c1"># last update</span>
 <span class="nb">print</span><span class="p">(</span><span class="n">metrics</span><span class="o">.</span><span class="n">avg</span><span class="p">)</span>  <span class="c1"># exact average over all accumulated state</span>
 </code></pre></div></td></tr></table></div>
+<p>For classification, the factories accept <code>from_logits=True</code> for logits
+and <code>False</code> for probabilities. The default <code>None</code> uses the range of the
+valid scores in each reduction. Specify the scale when all logits can fall
+inside [0, 1]. The global mode decides after combining observations across
+batches and ranks. Streaming mode decides per update.</p>
+<p>For multiclass scores, <code>class_dim</code> addresses the original logical axes.
+With <code>[C, B, T]</code> scores and <code>[B, T]</code> labels, use
+<code>multiclass_metrics(C, class_dim=0)</code>. A matching final axis is preferred
+when several axes could be classes. Nested scores and labels can place the
+batch on different axes as long as the individual observations match.
+Confusion-matrix metrics also accept integer class predictions directly.
+After filtering ignored targets, class indices must lie in <code>[0, num_classes)</code>.
+An update containing only class indices is rejected before accumulation if
+any metric requires scores, such as top-k accuracy, AUROC or average precision.
+Multiclass argmax and top-k use the original scores to preserve their order
+when a softmax would round two values to a tie. Probability-based metrics
+continue to use normalized predictions.</p>
+<p>Exact binary and multilabel AUROC and average precision retain the order of
+the original logits even when sigmoid rounds them to the same probability.
+These ranking metrics omit entirely ignored labels from macro and weighted
+averages and report NaN for them in per-label results. When exact metrics store
+predictions, use consistent observation shapes across updates and ranks.
+Scalar class indices and vectors of class scores have different shapes.</p>
+<p>Regression metrics use at least float32 precision in the factory. With fewer
+than two valid samples, Pearson, Spearman and R² are undefined and return NaN.
+Error metrics still report the error for a single valid sample.</p>
 <h3 id="streaming-metrics">Streaming Metrics<a class="headerlink" href="#streaming-metrics" title="Permanent link">&para;</a></h3>
 <div class="language-python highlight"><table class="highlighttable"><tr><th colspan="2" class="filename"><span class="filename">Python</span></th></tr><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1</span>
 <span class="normal">2</span>
@@ -1900,7 +1929,7 @@ stay separate rather than being merged by leaf name alone.</p>
           </form>
         </aside>
       </div>
-      <script>var consent=__md_get("__consent");if(consent)for(var input of document.forms.consent.elements)input.name&&(input.checked=consent[input.name]||!1);else"file:"!==location.protocol&&setTimeout((function(){document.querySelector("[data-md-component=consent]").hidden=!1}),250);var form=document.forms.consent;for(var action of["submit","reset"])form.addEventListener(action,(function(e){if(e.preventDefault(),"reset"===e.type)for(var n of document.forms.consent.elements)n.name&&(n.checked=!1);__md_set("__consent",Object.fromEntries(Array.from(new FormData(form).keys()).map((function(e){return[e,!0]})))),location.hash="",location.reload()}))</script>
+      <script>var consent=__md_get("__consent");if(consent)for(var input of document.forms.consent.elements)input.name&&(input.checked=consent[input.name]||!1);else"file:"!==location.protocol&&setTimeout(function(){document.querySelector("[data-md-component=consent]").hidden=!1},250);var form=document.forms.consent;for(var action of["submit","reset"])form.addEventListener(action,function(e){if(e.preventDefault(),"reset"===e.type)for(var n of document.forms.consent.elements)n.name&&(n.checked=!1);__md_set("__consent",Object.fromEntries(Array.from(new FormData(form).keys()).map(function(e){return[e,!0]}))),location.hash="",location.reload()})</script>
     
     
       

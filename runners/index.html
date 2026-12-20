@@ -44,7 +44,7 @@
       
       
       <link rel="icon" href="../assets/images/logo.ico">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -74,7 +74,7 @@
     
       <link rel="stylesheet" href="../assets/css/extra.css">
     
-    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
   
@@ -83,7 +83,7 @@
   
   
 
-<script id="__analytics">function __md_analytics(){function e(){dataLayer.push(arguments)}window.dataLayer=window.dataLayer||[],e("js",new Date),e("config","G-RE7EKZ9T8D"),document.addEventListener("DOMContentLoaded",(function(){document.forms.search&&document.forms.search.query.addEventListener("blur",(function(){this.value&&e("event","search",{search_term:this.value})}));document$.subscribe((function(){var t=document.forms.feedback;if(void 0!==t)for(var a of t.querySelectorAll("[type=submit]"))a.addEventListener("click",(function(a){a.preventDefault();var n=document.location.pathname,d=this.getAttribute("data-md-value");e("event","feedback",{page:n,data:d}),t.firstElementChild.disabled=!0;var r=t.querySelector(".md-feedback__note [data-md-value='"+d+"']");r&&(r.hidden=!1)})),t.hidden=!1})),location$.subscribe((function(t){e("config","G-RE7EKZ9T8D",{page_path:t.pathname})}))}));var t=document.createElement("script");t.async=!0,t.src="https://www.googletagmanager.com/gtag/js?id=G-RE7EKZ9T8D",document.getElementById("__analytics").insertAdjacentElement("afterEnd",t)}</script>
+<script id="__analytics">function __md_analytics(){function e(){dataLayer.push(arguments)}window.dataLayer=window.dataLayer||[],e("js",new Date),e("config","G-RE7EKZ9T8D"),document.addEventListener("DOMContentLoaded",function(){document.forms.search&&document.forms.search.query.addEventListener("blur",function(){this.value&&e("event","search",{search_term:this.value})});document$.subscribe(function(){var t=document.forms.feedback;if(void 0!==t)for(var a of t.querySelectorAll("[type=submit]"))a.addEventListener("click",function(a){a.preventDefault();var n=document.location.pathname,d=this.getAttribute("data-md-value");e("event","feedback",{page:n,data:d}),t.firstElementChild.disabled=!0;var r=t.querySelector(".md-feedback__note [data-md-value='"+d+"']");r&&(r.hidden=!1)}),t.hidden=!1}),location$.subscribe(function(t){e("config","G-RE7EKZ9T8D",{page_path:t.pathname})})});var t=document.createElement("script");t.async=!0,t.src="https://www.googletagmanager.com/gtag/js?id=G-RE7EKZ9T8D",document.getElementById("__analytics").insertAdjacentElement("afterEnd",t)}</script>
   
     <script>if("undefined"!=typeof __md_analytics){var consent=__md_get("__consent");consent&&consent.analytics&&__md_analytics()}</script>
   
@@ -1235,6 +1235,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#exponential-moving-average" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exponential moving average
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#loss-reduction-and-clipping" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1472,8 +1483,8 @@ metadata once user-owned attributes are present.</p>
 <p>Step-mode semantics:</p>
 <ul>
 <li><code>train</code> dispatches to <code>train_steps</code> when <code>epochs</code> is unset (<code>is_step_mode=True</code>).</li>
-<li><code>TorchRunner</code> keeps epoch-mode and step-mode loops separate on purpose to keep control flow local and
-  override points explicit.</li>
+<li>Epoch and step budgets share the same accumulation and split execution.
+  Step mode can consume several loader passes to reach its update target.</li>
 <li><code>evaluate_steps(split, steps=None)</code> is always bounded-step evaluation.
   When <code>steps</code> is omitted, it defaults to <code>max(steps_budget // 20, 1)</code>.</li>
 </ul>
@@ -1519,16 +1530,77 @@ existing epoch-indexed history must retain that indexing mode on full resume;
 model-only loading can start a new run with the new schedule.</p>
 <p><code>score.mode</code> accepts <code>min</code> or <code>max</code>. Leaving it unset preserves the existing
 rule: minimize <code>loss</code>, maximize other metric names.</p>
+<h2 id="exponential-moving-average">Exponential moving average<a class="headerlink" href="#exponential-moving-average" title="Permanent link">&para;</a></h2>
+<p>Set <code>ema.enabled</code> to use PyTorch&rsquo;s <code>AveragedModel</code> for evaluation, inference
+and model-only exports. EMA is off by default. The other settings below show
+the DanLing defaults.</p>
+<div class="language-yaml highlight"><table class="highlighttable"><tr><th colspan="2" class="filename"><span class="filename">YAML</span></th></tr><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1</span>
+<span class="normal">2</span>
+<span class="normal">3</span>
+<span class="normal">4</span>
+<span class="normal">5</span>
+<span class="normal">6</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="nt">ema</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enabled</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">decay</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.9999</span>
+<span class="w">  </span><span class="nt">warmup</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+<span class="w">  </span><span class="nt">update_every</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
+<span class="w">  </span><span class="nt">use_buffers</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+</code></pre></div></td></tr></table></div>
+<p>The first successful optimizer step copies the model. With <code>update_every: 8</code>,
+subsequent updates occur at steps 9, 17 and so on. Accumulation microbatches
+and skipped updates do not advance the schedule. With warmup, the decay at
+optimizer step <code>s</code> is <code>min(decay, 1 - s ** (-2/3))</code>. PyTorch copies buffers
+from the online model at each update unless <code>use_buffers</code> enables averaging.</p>
+<p>Full checkpoints include the online model, averaged weights and averaging
+counter. Resume with the same EMA settings. Loading pretrained weights starts
+a new average from the imported weights. Pipeline schedules bind their own
+training stages and currently do not support EMA.</p>
 <h2 id="loss-reduction-and-clipping">Loss reduction and clipping<a class="headerlink" href="#loss-reduction-and-clipping" title="Permanent link">&para;</a></h2>
-<p>Mean losses accumulate as numerators and are divided once by the global window&rsquo;s
-denominator. Weighted CE/NLL uses the valid target class-weight sum. Batch
-<code>loss_normalizer</code> metadata can supply a nonnegative real denominator/weight for
-custom objectives. A criterion with <code>reduction="sum"</code> accumulates additively;
-with explicit <code>loss_normalizer</code>, it declares a summed numerator to divide by that
-denominator. Unknown criteria retain microbatch-mean accumulation by default.
-Custom objectives can override <code>_get_loss_normalizer()</code> and <code>_get_loss_reduction()</code>.
-Zero-weight microbatches contribute no gradient; an entirely zero-weight global
-window skips the optimizer, step scheduler, EMA and update counter.</p>
+<p>A criterion can return a scalar or a <code>danling.runners.Loss</code>. The runner adds
+numerators across microbatches and ranks and divides once per optimizer update.
+Evaluation uses the same contributions. Built-in mean losses count their
+actual observations. CE and NLL count valid labels or their class weights
+after aligning labels with the prediction. An unknown scalar mean counts as
+one observation per microbatch. For targetless scalar means, an input
+<code>attention_mask</code> supplies the valid token count. An explicit <code>Loss</code> owns
+its reduction regardless of the input mask.</p>
+<p>For a custom objective, return its additive terms directly from the criterion
+or override <code>compute_loss(pred, target)</code> on the runner. Migrate subclasses that
+overrode <code>_compute_loss</code> or <code>_get_loss_reduction</code> to this method. The returned
+<code>Loss</code> defines the reduction. A masked mean needs no separate criterion.</p>
+<div class="language-python highlight"><table class="highlighttable"><tr><th colspan="2" class="filename"><span class="filename">Python</span></th></tr><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">1</span>
+<span class="normal">2</span>
+<span class="normal">3</span>
+<span class="normal">4</span>
+<span class="normal">5</span>
+<span class="normal">6</span>
+<span class="normal">7</span>
+<span class="normal">8</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">danling.runners</span><span class="w"> </span><span class="kn">import</span> <span class="n">Loss</span><span class="p">,</span> <span class="n">TorchRunner</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">MaskedRunner</span><span class="p">(</span><span class="n">TorchRunner</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_loss</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">pred</span><span class="p">,</span> <span class="n">target</span><span class="p">):</span>
+        <span class="n">values</span><span class="p">,</span> <span class="n">valid</span> <span class="o">=</span> <span class="n">target</span>
+        <span class="n">error</span> <span class="o">=</span> <span class="p">(</span><span class="n">pred</span> <span class="o">-</span> <span class="n">values</span><span class="p">)</span><span class="o">.</span><span class="n">masked_fill</span><span class="p">(</span><span class="o">~</span><span class="n">valid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span>
+        <span class="k">return</span> <span class="n">Loss</span><span class="p">(</span><span class="n">error</span><span class="o">.</span><span class="n">sum</span><span class="p">(),</span> <span class="n">valid</span><span class="o">.</span><span class="n">sum</span><span class="p">(),</span> <span class="n">active</span><span class="o">=</span><span class="n">valid</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+</code></pre></div></td></tr></table></div>
+<ul>
+<li><code>Loss(total)</code> accumulates a sum. <code>Loss(total, weight)</code> contributes to a mean.
+  A zero weight can still have a numerator, as in class-weighted label smoothing.
+  Use <code>active=False</code> to discard both the value and the gradient.</li>
+<li>Batch metadata <code>loss_normalizer</code> or an override of <code>_get_loss_normalizer(data)</code>
+  assigns a weight to the batch mean or a denominator to a summed loss.
+  An explicit zero discards the batch. For a pipeline with a prediction-dependent
+  denominator, supply the contribution on each microbatch and omit the override.</li>
+<li>A window with no active terms or zero total weight skips the optimizer,
+  scheduler, EMA and update counter. Active replicas must agree on sum or mean.
+  Discarded contributions have no vote. A common scale keeps the local
+  backward pass in range and cancels when the optimizer step normalizes
+  the window.</li>
+</ul>
+<p>When DanLing builds the pipeline loaders, the first stage owns each random
+sample and sends the paired supervision to the last stage. Other stages
+advance a step cursor without loading a second copy of the sample.</p>
 <p>Pipeline <code>max_grad_norm</code> uses one model norm across stages and DTensor meshes.
 Runner-owned fp16 scales the backward loss on the final pipeline stage, keeps
 scales consistent on overflow, and includes scaler state in full checkpoints.</p>
@@ -1599,14 +1671,23 @@ the public checkpoint payload; <code>runner.results</code> remains readable and 
 <ul>
 <li><code>TorchRunner.build_dataloaders()</code> uses <code>StatefulDataLoader</code> for datasets that have not already been materialized.</li>
 <li>User-provided dataloaders participate when they implement <code>state_dict()</code> and <code>load_state_dict()</code>.</li>
-<li>Non-stateful dataloaders are skipped rather than wrapped or special-cased.</li>
+<li>A sequence such as a list can resume from a saved batch offset. Other custom
+  loaders must provide restorable state for mid-pass recovery.</li>
 <li><code>BaseRunner.load_checkpoint()</code> restores dataloaders after model/EMA/optimizer/scheduler state.</li>
 <li>DCP stores RNG, dataloader and FT state under rank-specific keys, retaining the public payload shape when loaded.</li>
 <li>With TorchFT enabled, each replica&rsquo;s local checkpoint takes precedence for its dataloader, RNG and Manager state.</li>
-<li><code>ParallelRunner</code> middle-stage proxy loaders save their placeholder cursor along with the underlying loader state.</li>
+<li>Pipeline proxy loaders save their cursor without fetching the first stage&rsquo;s samples.</li>
 </ul>
-<p>Step-mode checkpoints retain the active split target and each split&rsquo;s sampler
-epoch. A graceful SIGTERM waits until the current accumulation window finishes,
+<p>A full checkpoint records the active split, any observed end of input,
+completed splits, local loss and metric accumulators, and early stopping
+progress. A restored partial final window can finish its split without
+opening the loader again. Step-mode checkpoints also retain the split target
+and sampler epoch. Checkpoints with consumed loaders and no split progress
+cannot establish the next action. Use <code>load_pretrained</code> for weights only.</p>
+<p>Queued asynchronous writes freeze the payload before returning. A published
+history entry names a completed epoch or step. A shutdown save refreshes
+<code>latest</code> without claiming that a partial epoch finished.</p>
+<p>A graceful SIGTERM waits until the current accumulation window finishes,
 before fetching another batch, then saves and drains checkpoint I/O. A second
 SIGTERM exits immediately. Custom loops can override <code>can_checkpoint_for_shutdown()</code>
 to declare their own consistent data/update boundary.</p>
@@ -1810,7 +1891,14 @@ shared-cache <code>Compiler.compile_modules</code>; module identities, state-dic
 call hooks remain intact. Unselected modules stay eager. Compilation still
 requires <code>compile.enabled=True</code>. For the default <code>GraphRunner</code> step,
 <code>compile.fullgraph</code> applies to the model and loss together. When the compiler
-backend compiles the backward, native autograd invokes it.</p>
+backend compiles the backward, native autograd invokes it. The default graph
+step returns detached predictions and a differentiable contribution. The
+runner differentiates its numerator using the same scale for the entire
+accumulation window, then reports a detached loss.
+A custom <code>build_graph_train_step</code> returns the prediction, the loss and its
+gradients. Differentiate the numerator when returning a <code>Loss</code>, or the
+reported scalar when returning a local mean. Use <code>Loss</code> whenever a local
+mean can be undefined and the numerator still contributes.</p>
 <p>For named activation-checkpoint boundaries, set
 <code>activation_checkpoint.enabled=True</code> and <code>activation_checkpoint.regions=["blocks"]</code>
 instead of <code>module_classes</code>. Override <code>activation_checkpoint_regions(model)</code> or
@@ -1852,6 +1940,11 @@ builds a <code>torch.distributed.pipelining</code> schedule internally from
 non-interleaved for current pipeline+FSDP stability, with migration to
 <code>"Interleaved1F1B"</code> planned after upstream issue
 <code>pytorch/pytorch#164756</code> is resolved.</p>
+<p>If you wrap a stage in DDP inside <code>parallelize_model</code>, use the process
+group containing that stage&rsquo;s replicas. For runner-built schedules,
+DanLing compiles the inner module so PyTorch still recognizes DDP.
+Metadata inference leaves gradient reduction to the schedule, which
+synchronizes the accumulated gradients on the final microbatch backward.</p>
 <h2 id="platform-support">Platform support<a class="headerlink" href="#platform-support" title="Permanent link">&para;</a></h2>
 <p>Supported runner stacks:</p>
 <table>
@@ -2151,7 +2244,7 @@ CPU runs leave CUDA memory diagnostics inactive.</p>
           </form>
         </aside>
       </div>
-      <script>var consent=__md_get("__consent");if(consent)for(var input of document.forms.consent.elements)input.name&&(input.checked=consent[input.name]||!1);else"file:"!==location.protocol&&setTimeout((function(){document.querySelector("[data-md-component=consent]").hidden=!1}),250);var form=document.forms.consent;for(var action of["submit","reset"])form.addEventListener(action,(function(e){if(e.preventDefault(),"reset"===e.type)for(var n of document.forms.consent.elements)n.name&&(n.checked=!1);__md_set("__consent",Object.fromEntries(Array.from(new FormData(form).keys()).map((function(e){return[e,!0]})))),location.hash="",location.reload()}))</script>
+      <script>var consent=__md_get("__consent");if(consent)for(var input of document.forms.consent.elements)input.name&&(input.checked=consent[input.name]||!1);else"file:"!==location.protocol&&setTimeout(function(){document.querySelector("[data-md-component=consent]").hidden=!1},250);var form=document.forms.consent;for(var action of["submit","reset"])form.addEventListener(action,function(e){if(e.preventDefault(),"reset"===e.type)for(var n of document.forms.consent.elements)n.name&&(n.checked=!1);__md_set("__consent",Object.fromEntries(Array.from(new FormData(form).keys()).map(function(e){return[e,!0]}))),location.hash="",location.reload()})</script>
     
     
       
