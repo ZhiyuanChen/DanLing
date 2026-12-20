@@ -71,7 +71,7 @@ def infer_device(device: torch.device | str | None = None) -> torch.device:
             inferred_device = torch.device("cpu")
 
     if inferred_device is None:
-        warn("Failed to infer device, defaulting to CPU.")
+        warn("Failed to infer device, defaulting to CPU.", stacklevel=2)
         inferred_device = torch.device("cpu")
 
     return inferred_device
