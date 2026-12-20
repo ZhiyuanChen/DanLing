@@ -420,10 +420,8 @@ class BaseRunner(metaclass=MetaRunner):
         result: RoundDict[str, Any] | Mapping[str, Any] | None = None,
     ) -> RoundDict:
         if length is None:
-            try:
-                length = len(self.dataloaders[split]) - 1
-            except (TypeError, NotImplementedError):
-                length = "∞"
+            size = self._loader_length(self.dataloaders[split])
+            length = size - 1 if size is not None else "∞"
 
         if result is None:
             result = self.get_step_result()
@@ -468,11 +466,7 @@ class BaseRunner(metaclass=MetaRunner):
 
     @staticmethod
     def _format_summary(prefix: str, fields: Mapping[str, Any]) -> str:
-        items = []
-        for key, value in fields.items():
-            if value is None:
-                continue
-            items.append(f"{key}={value}")
+        items = (f"{key}={value}" for key, value in fields.items() if value is not None)
         return f"{prefix}: {' '.join(items)}"
 
     def _runtime_device_summary(self) -> str | None:
@@ -482,12 +476,6 @@ class BaseRunner(metaclass=MetaRunner):
         try:
             return str(device)
         except Exception:
-            return None
-
-    def _safe_batch_size(self) -> int | None:
-        try:
-            return self.batch_size
-        except AttributeError:
             return None
 
     def _checkpoint_summary_fields(self) -> dict[str, Any]:
@@ -511,12 +499,6 @@ class BaseRunner(metaclass=MetaRunner):
                 return f"storage failure: {storage_failure}: {exc}"
         return f"{type(exc).__name__}: {exc}"
 
-    @staticmethod
-    def _restore_source_label(source: Mapping[Any, Any] | PathStr) -> str:
-        if isinstance(source, Mapping):
-            return "<mapping>"
-        return os.fsdecode(source)
-
     def log_restore_summary(
         self,
         *,
@@ -527,7 +509,7 @@ class BaseRunner(metaclass=MetaRunner):
     ) -> None:
         fields = {
             "kind": kind,
-            "source": self._restore_source_label(source),
+            "source": "<mapping>" if isinstance(source, Mapping) else os.fsdecode(source),
             "step": self.train_state.global_step,
             "epoch": self.train_state.epoch,
             "optimizer": optimizer,
@@ -553,7 +535,7 @@ class BaseRunner(metaclass=MetaRunner):
             "precision": self.precision,
             "compile": self.config.get("compile.enabled"),
             "boundary": boundary,
-            "batch_size": self._safe_batch_size(),
+            "batch_size": getattr(self, "batch_size", None),
             "accum": self.accum_steps,
             "train": ",".join(train_splits) if train_splits else None,
             "eval": ",".join(evaluate_splits) if evaluate_splits else None,
@@ -631,8 +613,8 @@ class BaseRunner(metaclass=MetaRunner):
             if isinstance(score, Mapping):
                 nested = RoundDict(score)
                 nested.setattr("separator", "/")
-                for nested_name, nested_score in cast(Mapping[str, object], nested.dict(flatten=True)).items():
-                    add_score(f"{tag}/{nested_name}", nested_score)
+                for name, value in cast(Mapping[str, object], nested.dict(flatten=True)).items():
+                    add_score(f"{tag}/{name}" if tag else str(name), value)
                 return
 
             if isinstance(score, Sequence) and not isinstance(score, (str, bytes)):
@@ -642,11 +624,7 @@ class BaseRunner(metaclass=MetaRunner):
 
             flat_result[tag] = score
 
-        flattened = RoundDict(result)
-        flattened.setattr("separator", "/")
-        for name, score in cast(Mapping[str, object], flattened.dict(flatten=True)).items():
-            add_score(str(name), score)
-
+        add_score("", result)
         return flat_result
 
     def write_result(self, result: RoundDict[str, Any], split: str, steps: int | None = None) -> None:
@@ -660,11 +638,12 @@ class BaseRunner(metaclass=MetaRunner):
         for name, score in flat_result.items():
             self.write_score(name, score, split, steps)
 
+        if self.wandb is None and self.mlflow is None:
+            return
+        payload = {f"{split}/{name}": score for name, score in flat_result.items()}
         if self.wandb is not None:
-            payload = {f"{split}/{name}": score for name, score in flat_result.items()}
             self.wandb.log(payload, step=steps)
         if self.mlflow is not None:
-            payload = {f"{split}/{name}": score for name, score in flat_result.items()}
             self.mlflow.log_metrics(payload, step=steps)
 
     def write_score(self, name: str, score: float, split: str, steps: int) -> None:
@@ -674,22 +653,15 @@ class BaseRunner(metaclass=MetaRunner):
     @catch
     @on_main_process
     def save_result(self) -> None:
-        if not self.latest_result:
+        latest = self.latest_result
+        if not latest:
             return
-        payload = {
-            "name": self.name,
-            "id": self.id,
-            "timestamp": self.timestamp,
-            "results": round(self.results, 8),
-        }
+        metadata = {"name": self.name, "id": self.id, "timestamp": self.timestamp}
+        payload = {**metadata, "results": round(self.results, 8)}
         self.save(payload, os.path.join(self.workspace.dir, "results.json"), indent=4)
 
-        latest = round(self.latest_result, 8)
-        latest_payload = {"name": self.name, "id": self.id, "timestamp": self.timestamp}
-        latest_payload.update(dict(latest))
-
-        latest_path = os.path.join(self.workspace.dir, "latest.json")
-        self.save(latest_payload, latest_path, indent=4)
+        latest_payload = {**metadata, **round(latest, 8)}
+        self.save(latest_payload, os.path.join(self.workspace.dir, "latest.json"), indent=4)
 
         if self.is_best:
             self.save(latest_payload, os.path.join(self.workspace.dir, "best.json"), indent=4)

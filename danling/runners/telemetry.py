@@ -25,7 +25,7 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -133,12 +133,16 @@ class RuntimeDiagnostics:
         context = dict(self.context() if context is None else context)
 
         def completed(result):
-            error = None if result.cancelled() else result.exception()
+            if result.cancelled():
+                status = "cancelled"
+            else:
+                error = result.exception()
+                status = "ok" if error is None else type(error).__name__
             self.event(
                 phase,
                 context=context,
                 duration_seconds=time.perf_counter() - started,
-                status="cancelled" if result.cancelled() else ("ok" if error is None else type(error).__name__),
+                status=status,
                 **fields,
             )
 
@@ -192,6 +196,17 @@ def _max_optional(lhs: float | None, rhs: float | None) -> float | None:
     if rhs is None:
         return lhs
     return max(lhs, rhs)
+
+
+def _batch_tensors(data: Any) -> Iterator[torch.Tensor]:
+    if torch.is_tensor(data):
+        yield data
+    elif isinstance(data, Mapping):
+        for value in data.values():
+            yield from _batch_tensors(value)
+    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
+        for value in data:
+            yield from _batch_tensors(value)
 
 
 @dataclass
@@ -280,37 +295,18 @@ class LoopTelemetry:
         self.processed_batches += 1
         self.runner.meters.time.update(current_time - self.step_time)
         self.step_time = current_time
-        self.total.observe_progress(
-            sample_count=sample_count,
-            sample_known=sample_known,
-            token_count=token_count,
-            token_known=token_known,
-        )
-        self.interval.observe_progress(
-            sample_count=sample_count,
-            sample_known=sample_known,
-            token_count=token_count,
-            token_known=token_known,
-        )
-        self.total.observe_peaks(
-            peak_allocated_mb=peak_allocated_mb,
-            peak_reserved_mb=peak_reserved_mb,
-        )
-        self.interval.observe_peaks(
-            peak_allocated_mb=peak_allocated_mb,
-            peak_reserved_mb=peak_reserved_mb,
-        )
+        for snapshot in (self.total, self.interval):
+            snapshot.observe_progress(
+                sample_count=sample_count,
+                sample_known=sample_known,
+                token_count=token_count,
+                token_known=token_known,
+            )
+            snapshot.observe_peaks(peak_allocated_mb=peak_allocated_mb, peak_reserved_mb=peak_reserved_mb)
 
     def consume_interval(self, *, iteration: int) -> tuple[int, RuntimeTelemetrySnapshot]:
         steps = iteration - self.last_print_iteration
-        snapshot = RuntimeTelemetrySnapshot(
-            sample_count=self.interval.sample_count,
-            sample_known=self.interval.sample_known,
-            token_count=self.interval.token_count,
-            token_known=self.interval.token_known,
-            peak_allocated_mb=self.interval.peak_allocated_mb,
-            peak_reserved_mb=self.interval.peak_reserved_mb,
-        )
+        snapshot = self.interval
         self.interval = RuntimeTelemetrySnapshot()
         self.last_print_iteration = iteration
         return steps, snapshot
@@ -334,39 +330,31 @@ class LoopTelemetry:
         peak_reserved_mb = snapshot.peak_reserved_mb
 
         if self.runner.distributed and dist.is_available() and dist.is_initialized():
-            elapsed_tensor = torch.tensor([elapsed], dtype=torch.float64, device=self.reduce_device)
-            self.runner.all_reduce(elapsed_tensor, op=dist.ReduceOp.MAX)
-            elapsed = float(elapsed_tensor.item())
-
-            count_tensor = torch.tensor(
+            # Reduce once per operation. Presence flags distinguish zero from missing data.
+            counts = torch.tensor(
+                [sample_count, sample_known, token_count, token_known],
+                dtype=torch.int64,
+                device=self.reduce_device,
+            )
+            maxima = torch.tensor(
                 [
-                    float(sample_count),
-                    float(sample_known),
-                    float(token_count),
-                    float(token_known),
+                    elapsed,
+                    peak_allocated_mb or 0.0,
+                    peak_allocated_mb is not None,
+                    peak_reserved_mb or 0.0,
+                    peak_reserved_mb is not None,
                 ],
                 dtype=torch.float64,
                 device=self.reduce_device,
             )
-            self.runner.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
-            sample_count = int(round(float(count_tensor[0].item())))
-            sample_known = count_tensor[1].item() > 0
-            token_count = int(round(float(count_tensor[2].item())))
-            token_known = count_tensor[3].item() > 0
-
-            peak_tensor = torch.tensor(
-                [
-                    0.0 if peak_allocated_mb is None else float(peak_allocated_mb),
-                    1.0 if peak_allocated_mb is not None else 0.0,
-                    0.0 if peak_reserved_mb is None else float(peak_reserved_mb),
-                    1.0 if peak_reserved_mb is not None else 0.0,
-                ],
-                dtype=torch.float64,
-                device=self.reduce_device,
-            )
-            self.runner.all_reduce(peak_tensor, op=dist.ReduceOp.MAX)
-            peak_allocated_mb = float(peak_tensor[0].item()) if peak_tensor[1].item() > 0 else None
-            peak_reserved_mb = float(peak_tensor[2].item()) if peak_tensor[3].item() > 0 else None
+            self.runner.all_reduce(counts, op=dist.ReduceOp.SUM)
+            self.runner.all_reduce(maxima, op=dist.ReduceOp.MAX)
+            sample_count, sample_ranks, token_count, token_ranks = counts.tolist()
+            sample_known = sample_ranks > 0
+            token_known = token_ranks > 0
+            elapsed, allocated, has_allocated, reserved, has_reserved = maxima.tolist()
+            peak_allocated_mb = allocated if has_allocated else None
+            peak_reserved_mb = reserved if has_reserved else None
 
         if steps > 0:
             result["time"] = elapsed / steps
@@ -388,29 +376,6 @@ class LoopTelemetry:
             result["mem_reserved_mb"] = peak_reserved_mb
         return result
 
-    def _configured_flops(
-        self,
-        *,
-        sample_count: int,
-        sample_known: bool,
-        token_count: int,
-        token_known: bool,
-        sample_key: str,
-        token_key: str,
-    ) -> float | None:
-        performance = self.runner.config.get("performance")
-        if not isinstance(performance, Mapping):
-            return None
-
-        flops_per_token = performance.get(token_key)
-        if token_known and flops_per_token is not None:
-            return float(flops_per_token) * token_count
-
-        flops_per_sample = performance.get(sample_key)
-        if sample_known and flops_per_sample is not None:
-            return float(flops_per_sample) * sample_count
-        return None
-
     def merge_flop_metrics(
         self,
         result,
@@ -428,36 +393,25 @@ class LoopTelemetry:
         if not isinstance(performance, Mapping):
             return
 
-        model_flops = self._configured_flops(
-            sample_count=sample_count,
-            sample_known=sample_known,
-            token_count=token_count,
-            token_known=token_known,
-            sample_key="model_flops_per_sample",
-            token_key="model_flops_per_token",
-        )
-        hardware_flops = self._configured_flops(
-            sample_count=sample_count,
-            sample_known=sample_known,
-            token_count=token_count,
-            token_known=token_known,
-            sample_key="hardware_flops_per_sample",
-            token_key="hardware_flops_per_token",
-        )
         peak_flops = performance.get("peak_flops")
         peak_flops = None if peak_flops is None else float(peak_flops)
 
-        if model_flops is not None:
-            flops_per_second = model_flops / elapsed_seconds
-            result["tflops"] = flops_per_second / 1e12
+        for kind, rate_key, utilization_key in (
+            ("model", "tflops", "mfu_pct"),
+            ("hardware", "hw_tflops", "hfu_pct"),
+        ):
+            per_token = performance.get(f"{kind}_flops_per_token")
+            per_sample = performance.get(f"{kind}_flops_per_sample")
+            if token_known and per_token is not None:
+                flops = float(per_token) * token_count
+            elif sample_known and per_sample is not None:
+                flops = float(per_sample) * sample_count
+            else:
+                continue
+            flops_per_second = flops / elapsed_seconds
+            result[rate_key] = flops_per_second / 1e12
             if peak_flops:
-                result["mfu_pct"] = 100 * flops_per_second / peak_flops
-
-        if hardware_flops is not None:
-            flops_per_second = hardware_flops / elapsed_seconds
-            result["hw_tflops"] = flops_per_second / 1e12
-            if peak_flops:
-                result["hfu_pct"] = 100 * flops_per_second / peak_flops
+                result[utilization_key] = 100 * flops_per_second / peak_flops
 
     def emit_log(
         self,
@@ -476,14 +430,8 @@ class LoopTelemetry:
         if reduced_loss is not None:
             result["loss"] = reduced_loss.item()
         peak_allocated_mb, peak_reserved_mb = self.current_peak_memory_mb()
-        snapshot.observe_peaks(
-            peak_allocated_mb=peak_allocated_mb,
-            peak_reserved_mb=peak_reserved_mb,
-        )
-        self.total.observe_peaks(
-            peak_allocated_mb=peak_allocated_mb,
-            peak_reserved_mb=peak_reserved_mb,
-        )
+        for counters in (self.total, snapshot):
+            counters.observe_peaks(peak_allocated_mb=peak_allocated_mb, peak_reserved_mb=peak_reserved_mb)
         log_current_time = self.runner.loop_time(sync=True)
         self.merge_result(
             result,
@@ -537,37 +485,11 @@ class LoopTelemetry:
 
     @staticmethod
     def find_nested_tensor(data: Any) -> NestedTensor | None:
-        if isinstance(data, NestedTensor):
-            return data
-        if isinstance(data, Mapping):
-            for value in data.values():
-                nested = LoopTelemetry.find_nested_tensor(value)
-                if nested is not None:
-                    return nested
-            return None
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            for value in data:
-                nested = LoopTelemetry.find_nested_tensor(value)
-                if nested is not None:
-                    return nested
-        return None
+        return next((tensor for tensor in _batch_tensors(data) if isinstance(tensor, NestedTensor)), None)
 
     @staticmethod
     def find_batch_tensor(data: Any) -> torch.Tensor | None:
-        if torch.is_tensor(data) and data.ndim > 0:
-            return data
-        if isinstance(data, Mapping):
-            for value in data.values():
-                tensor = LoopTelemetry.find_batch_tensor(value)
-                if tensor is not None:
-                    return tensor
-            return None
-        if isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
-            for value in data:
-                tensor = LoopTelemetry.find_batch_tensor(value)
-                if tensor is not None:
-                    return tensor
-        return None
+        return next((tensor for tensor in _batch_tensors(data) if tensor.ndim > 0), None)
 
     def infer_batch_counts(self, data: Any) -> tuple[int, bool, int, bool]:
         if not getattr(self.runner, "reports_batch_telemetry", True):
