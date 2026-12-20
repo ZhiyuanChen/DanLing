@@ -7726,13 +7726,13 @@ def flatten(func, args, kwargs, *, raw_output=False, values=None):
                 ragged_dims=out_ragged_dims,
             )
         return per_element_fallback(func, (source, start_adj, end_adj), kwargs)
-    packed_positions = tuple(source._static_dims.index(dim) for dim in flattened_dims)
-    first_packed_position = packed_positions[0]
-    if packed_positions != tuple(range(first_packed_position, first_packed_position + len(flattened_dims))):
-        return per_element_fallback(func, (source, start_adj, end_adj), kwargs)
-
-    values_start = 1 + first_packed_position
-    values_end = values_start + len(flattened_dims) - 1
+    packed_dims = tuple(1 + source._static_dims.index(dim) for dim in flattened_dims)
+    values_start = min(packed_dims)
+    values_end = values_start + len(packed_dims) - 1
+    if packed_dims != tuple(range(values_start, values_end + 1)):
+        # The merged axis takes the first physical slot occupied by any of its logical axes.
+        remaining = tuple(dim for dim in range(values_start, values.dim()) if dim not in packed_dims)
+        values = values.permute(*range(values_start), *packed_dims, *remaining)
     out_values = func(values, values_start, values_end, **kwargs)
     merged = torch.prod(source._physical_shape[:, start_adj : end_adj + 1], dim=1, keepdim=True)
     out_shape = torch.cat(
@@ -7741,14 +7741,12 @@ def flatten(func, args, kwargs, *, raw_output=False, values=None):
     )
     physical_dims = list(source._max_physical_dims())
     physical_dims[start_adj : end_adj + 1] = [math.prod(physical_dims[start_adj : end_adj + 1])]
-    out_packed_sizes = None
     out_element_shapes = None
     if source._element_shapes is not None:
         out_element_shapes = tuple(
             shape[:start_adj] + (math.prod(shape[start_adj : end_adj + 1]),) + shape[end_adj + 1 :]
             for shape in source._element_shapes
         )
-        out_packed_sizes = source._packed_sizes_like(out_element_shapes)
     collapsed_rank = end_adj - start_adj
     shifted_permutation: list[int] = []
     flattened_inserted = False
@@ -7767,7 +7765,7 @@ def flatten(func, args, kwargs, *, raw_output=False, values=None):
         out_shape,
         source._logical_shape_from_physical_dims(physical_dims),
         permutation=tuple(shifted_permutation),
-        packed_sizes=out_packed_sizes,
+        packed_sizes=source._packed_sizes,
         element_shapes=out_element_shapes,
         preserve_ragged_offsets=True,
         raw_output=raw_output,
@@ -8832,14 +8830,12 @@ def unflatten(func, args, kwargs, *, raw_output=False, values=None):
     )
     physical_dims = list(source._max_physical_dims())
     physical_dims[dim_adj : dim_adj + 1] = [int(size) for size in resolved_sizes]
-    out_packed_sizes = None
     out_element_shapes = None
     if source._element_shapes is not None:
         inserted_sizes = tuple(int(size) for size in resolved_sizes)
         out_element_shapes = tuple(
             shape[:dim_adj] + inserted_sizes + shape[dim_adj + 1 :] for shape in source._element_shapes
         )
-        out_packed_sizes = source._packed_sizes_like(out_element_shapes)
     shifted_permutation: list[int] = []
     for physical_dim in source._permutation:
         if physical_dim < dim_adj:
@@ -8854,7 +8850,7 @@ def unflatten(func, args, kwargs, *, raw_output=False, values=None):
         out_shape,
         source._logical_shape_from_physical_dims(physical_dims),
         permutation=tuple(shifted_permutation),
-        packed_sizes=out_packed_sizes,
+        packed_sizes=source._packed_sizes,
         element_shapes=out_element_shapes,
         preserve_ragged_offsets=True,
         raw_output=raw_output,
