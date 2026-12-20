@@ -112,110 +112,45 @@ class _RunnerLogContextFilter(logging.Filter):
         return True
 
 
-def _delegate_print(
-    printer: Any,
-    *args: Any,
-    sep: str = " ",
-    end: str = "\n",
-    file: Any = None,
-    flush: bool = False,
-    force: bool = False,
-    **kwargs: Any,
-) -> None:
-    current_printer = builtins.print
-    if printer is current_printer:
-        printer(*args, sep=sep, end=end, file=file, flush=flush, **kwargs)
-        return
-    try:
-        printer(*args, sep=sep, end=end, file=file, flush=flush, force=force, **kwargs)
-    except TypeError:
-        printer(*args, sep=sep, end=end, file=file, flush=flush, **kwargs)
-
-
 class _PrintRouter:
-    def __init__(self, runner: BaseRunner, previous: Any, process: int) -> None:
-        self.runner = runner
-        self.previous = previous
-        self.process = int(process)
-        self.active = True
+    """Route prints to one runner until its workspace closes."""
 
-    def __call__(
-        self,
-        *args: Any,
-        sep: str = " ",
-        end: str = "\n",
-        file: Any = None,
-        flush: bool = False,
-        force: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        if not self.active:
-            _delegate_print(self.previous, *args, sep=sep, end=end, file=file, flush=flush, force=force, **kwargs)
-            return
-
-        if not force and self.runner.rank != self.process:
-            return
-
-        logger = self.runner.logger
-        if logger is not None:
-            msg = sep.join(str(a) for a in args)
-            if end and end != "\n":
-                msg += end.rstrip("\n")
-            logger.info(msg)
-            return
-
-        _delegate_print(self.previous, *args, sep=sep, end=end, file=file, flush=flush, force=force, **kwargs)
-
-
-class _PrintPatchGuard:
-    def __init__(self, runner: BaseRunner) -> None:
-        self.runner = runner
-        self.router: _PrintRouter | None = None
-        self.process = 0
-        self.installed = False
-
-    def install(self, process: int) -> _PrintRouter:
-        process = int(process)
-        if self.installed and self.router is not None and self.process == process:
-            return self.router
-
-        self.uninstall()
-        current = builtins.print
-        if (
-            isinstance(current, _PrintRouter)
-            and current.active
-            and current.runner is self.runner
-            and current.process == process
-        ):
-            self.router = current
-            self.process = process
-            self.installed = True
-            return current
-
-        router = _PrintRouter(self.runner, current, process)
-        self.router = router
+    def __init__(self, runner: BaseRunner, process: int) -> None:
+        self.runner: BaseRunner | None = runner
         self.process = process
-        self.installed = True
-        cast(Any, builtins).print = router
-        return router
+        self.previous: Any = builtins.print
 
-    def uninstall(self) -> None:
-        router = self.router
-        self.router = None
-        self.installed = False
-        if router is None:
-            return
-        router.active = False
-        previous = router.previous
-        if builtins.print is router:
-            cast(Any, builtins).print = _active_print_target(previous)
+    def __call__(self, *args: Any, force: bool = False, **kwargs: Any) -> None:
+        runner = self.runner
+        if runner is not None:
+            if not force and runner.rank != self.process:
+                return
+            if runner.logger is not None:
+                sep = kwargs.get("sep")
+                message = (" " if sep is None else sep).join(map(str, args))
+                end = kwargs.get("end")
+                if end:
+                    message += end.rstrip("\n")
+                runner.logger.info(message)
+                return
 
+        if force:
+            # An enclosing rank filter may also require force. Python's print rejects it.
+            try:
+                self.previous(*args, force=True, **kwargs)
+                return
+            except TypeError:
+                pass
+        self.previous(*args, **kwargs)
 
-def _active_print_target(printer: Any) -> Any:
-    current = printer
-    while isinstance(current, _PrintRouter) and not current.active:
-        current = current.previous
-    return current
+    def restore(self) -> None:
+        # Workspaces can close out of order. Skip closed runners when unwinding.
+        self.runner = None
+        if cast(Any, builtins).print is self:
+            previous = self.previous
+            while isinstance(previous, _PrintRouter) and previous.runner is None:
+                previous = previous.previous
+            cast(Any, builtins).print = previous
 
 
 class RunnerWorkspace:
@@ -223,7 +158,7 @@ class RunnerWorkspace:
 
     def __init__(self, runner: BaseRunner) -> None:
         self.runner = runner
-        self._print_guard = _PrintPatchGuard(runner)
+        self._print_router: _PrintRouter | None = None
 
     @cached_ensure_dir
     def workspace_root(self) -> str:
@@ -277,21 +212,14 @@ class RunnerWorkspace:
             rank_filter = _RunnerLogContextFilter(self.runner)
             plain_formatter = logging.Formatter("%(asctime)s [%(levelname)s]%(rank_context)s %(message)s")
 
-            stdout_handler = logging.StreamHandler(sys.stdout)
-            stdout_handler.addFilter(lambda record: record.levelno < logging.WARNING)
-            stdout_handler.addFilter(rank_filter)
-            stdout_handler.setFormatter(
-                ColorFormatter("%(message)s") if _stream_supports_color(stdout_handler.stream) else plain_formatter
-            )
-            logger.addHandler(stdout_handler)
-
-            stderr_handler = logging.StreamHandler(sys.stderr)
-            stderr_handler.setLevel(logging.WARNING)
-            stderr_handler.addFilter(rank_filter)
-            stderr_handler.setFormatter(
-                ColorFormatter("%(message)s") if _stream_supports_color(stderr_handler.stream) else plain_formatter
-            )
-            logger.addHandler(stderr_handler)
+            stdout = logging.StreamHandler(sys.stdout)
+            stdout.addFilter(lambda record: record.levelno < logging.WARNING)
+            stderr = logging.StreamHandler(sys.stderr)
+            stderr.setLevel(logging.WARNING)
+            for handler in (stdout, stderr):
+                handler.addFilter(rank_filter)
+                handler.setFormatter(ColorFormatter() if _stream_supports_color(handler.stream) else plain_formatter)
+                logger.addHandler(handler)
 
             file_handler = logging.FileHandler(self.log_file)
             file_handler.addFilter(rank_filter)
@@ -301,8 +229,13 @@ class RunnerWorkspace:
         self.runner.logger = logger
 
     def init_print(self, process: int = 0) -> None:
-        self.runner._print_process = int(process)
-        self._print_guard.install(process)
+        process = int(process)
+        if self._print_router is not None:
+            if self._print_router.process == process:
+                return
+            self._print_router.restore()
+        self._print_router = _PrintRouter(self.runner, process)
+        cast(Any, builtins).print = self._print_router
 
     @catch
     def save_metadata(self) -> None:
@@ -339,4 +272,6 @@ class RunnerWorkspace:
                 logger.removeHandler(handler)
             self.runner.logger = None
 
-        self._print_guard.uninstall()
+        if self._print_router is not None:
+            self._print_router.restore()
+            self._print_router = None

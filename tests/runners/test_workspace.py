@@ -127,6 +127,19 @@ def test_logging_keeps_file_output_plain(tmp_path: Path, runner_factory) -> None
     assert "\x1b[" not in file_log
 
 
+def test_nested_print_routing(capsys, runner_factory):
+    first = runner_factory()
+    first.workspace.init_print(process=1)
+    second = runner_factory()
+    capsys.readouterr()
+    print("hidden")
+    print("forced", force=True)  # type: ignore[call-overload]
+    first.close()
+    print("visible", "again", sep="-")
+    second.close()
+    assert capsys.readouterr().out.splitlines() == ["forced", "visible-again"]
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_print_restoration(tmp_path, capsys, runner_factory, failure):
     if failure:

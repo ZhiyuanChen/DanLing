@@ -143,7 +143,6 @@ class BaseRunner(metaclass=MetaRunner):
     fault_tolerance: FaultTolerance | None = None
 
     timestamp: str
-    _print_process: int
     _run_start_time: float | None
 
     def __init__(self, config: RunnerConfig | Mapping[str, Any]) -> None:
@@ -702,24 +701,12 @@ class BaseRunner(metaclass=MetaRunner):
             `config.checkpoint` > `config.resume` > `config.pretrained`.
         """
 
-        restore_target = self._resolve_auto_restore_target()
-        if restore_target is None:
-            return
-
-        restore_kind, restore_source = restore_target
-        if restore_kind == "checkpoint":
-            self.load_checkpoint(restore_source)
-            return
-        self.load_pretrained(restore_source)
-
-    def _resolve_auto_restore_target(self) -> tuple[str, Mapping[Any, Any] | PathStr] | None:
-        checkpoint_source = self.config.get("checkpoint")
-        checkpoint_source_is_path = checkpoint_source is not None and not isinstance(checkpoint_source, Mapping)
+        checkpoint = self.config.get("checkpoint")
+        has_checkpoint = checkpoint is not None and not isinstance(checkpoint, Mapping)
         resume = self.config.get("resume") is True
-        pretrained_source = self.config.get("pretrained")
+        pretrained = self.config.get("pretrained")
 
-        specified_count = int(checkpoint_source_is_path) + int(resume) + int(bool(pretrained_source))
-        if specified_count > 2:
+        if has_checkpoint and resume and pretrained:
             warn(
                 "`config.checkpoint`, `config.resume`, and `config.pretrained` are all set; "
                 "precedence is `checkpoint` > `resume` > `pretrained`",
@@ -727,16 +714,12 @@ class BaseRunner(metaclass=MetaRunner):
                 stacklevel=2,
             )
 
-        if checkpoint_source_is_path:
-            return ("checkpoint", checkpoint_source)
-
-        if resume:
-            return ("checkpoint", self._auto_resume_source())
-
-        if pretrained_source:
-            return ("pretrained", pretrained_source)
-
-        return None
+        if has_checkpoint:
+            self.load_checkpoint(checkpoint)
+        elif resume:
+            self.load_checkpoint(self._auto_resume_source())
+        elif pretrained:
+            self.load_pretrained(pretrained)
 
     def _auto_resume_source(self) -> str:
         backend = str(self.config.get("ckpt.backend", "auto")).strip().lower()
@@ -1413,9 +1396,7 @@ class BaseRunner(metaclass=MetaRunner):
         elif isinstance(checkpoint, (bytes, str, os.PathLike)):
             checkpoint_id = os.fspath(checkpoint)
             if os.path.isfile(checkpoint_id):
-                kwargs = dict(kwargs)
-                kwargs["map_location"] = "cpu"
-                kwargs["weights_only"] = False
+                kwargs.update(map_location="cpu", weights_only=False)
                 ckpt = load(checkpoint, *args, **kwargs)
             elif os.path.isdir(checkpoint_id):
                 # A directory checkpoint is a DCP checkpoint (the DDP/distributed default). Its runner config
@@ -1465,9 +1446,7 @@ class BaseRunner(metaclass=MetaRunner):
     def read_checkpoint(self, checkpoint: Mapping | bytes | str | os.PathLike, *args, **kwargs) -> Mapping[str, Any]:
         """Normalize checkpoint input into an in-memory mapping payload."""
         if isinstance(checkpoint, (bytes, str, os.PathLike)):
-            kwargs = dict(kwargs)
-            kwargs["map_location"] = "cpu"
-            kwargs["weights_only"] = False
+            kwargs.update(map_location="cpu", weights_only=False)
             return load(checkpoint, *args, **kwargs)
         if isinstance(checkpoint, Mapping):
             return checkpoint
@@ -1488,9 +1467,8 @@ class BaseRunner(metaclass=MetaRunner):
             save(obj, tmp_path, *args, **kwargs)
             os.replace(tmp_path, path)
         except Exception:
-            if os.path.exists(tmp_path):
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
             raise
         return file
 
@@ -1572,10 +1550,7 @@ class BaseRunner(metaclass=MetaRunner):
     @property
     def epochs(self) -> int | None:
         """Configured epoch budget, if present."""
-        epochs = self.config.get("epochs")
-        if epochs is not None:
-            return epochs
-        return None
+        return self.config.get("epochs")
 
     @epochs.setter
     def epochs(self, epochs: int) -> None:
@@ -1644,10 +1619,12 @@ class BaseRunner(metaclass=MetaRunner):
     @property
     def progress(self) -> float:
         """Normalized training progress in `[0, 1]`."""
-        if self.steps is not None:
-            return self.train_state.global_step / self.steps
-        if self.epochs is not None:
-            return self.train_state.epoch / self.epochs
+        steps = self.steps
+        if steps is not None:
+            return self.train_state.global_step / steps
+        epochs = self.epochs
+        if epochs is not None:
+            return self.train_state.epoch / epochs
         raise ValueError("cannot compute progress: neither `steps` nor `epochs` is configured")
 
     @property
@@ -1690,9 +1667,8 @@ class BaseRunner(metaclass=MetaRunner):
             return configured
         if self.epochs is not None:
             return 1
-        if self.steps is not None:
-            return max(ceil(self.steps / 20), 1)
-        return 8_192
+        steps = self.steps
+        return max(ceil(steps / 20), 1) if steps is not None else 8_192
 
     @property
     def log_interval(self) -> int:
@@ -1700,6 +1676,5 @@ class BaseRunner(metaclass=MetaRunner):
         configured = self.config.get("logging.interval")
         if configured is not None:
             return configured
-        if self.steps is not None:
-            return max(ceil(self.steps / 100), 1)
-        return 1_024
+        steps = self.steps
+        return max(ceil(steps / 100), 1) if steps is not None else 1_024

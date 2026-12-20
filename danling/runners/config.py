@@ -156,10 +156,9 @@ class ParallelConfig(chanfig.Config):
 
     def __post_init__(self, *args, **kwargs) -> None:
         super().__post_init__(*args, **kwargs)
-        if "axes" not in self:
-            self.axes = ParallelAxesConfig()
-        elif not isinstance(self.axes, ParallelAxesConfig):
-            self.axes = ParallelAxesConfig(self.axes)
+        axes = self.get("axes")
+        if not isinstance(axes, ParallelAxesConfig):
+            self.axes = ParallelAxesConfig(axes)
 
 
 class DataloaderCheckpointConfig(chanfig.Config):
@@ -204,10 +203,9 @@ class CheckpointConfig(chanfig.Config):
 
     def __post_init__(self, *args, **kwargs) -> None:
         super().__post_init__(*args, **kwargs)
-        if "dataloader_checkpoint" not in self:
-            self.dataloader_checkpoint = DataloaderCheckpointConfig()
-        elif not isinstance(self.dataloader_checkpoint, DataloaderCheckpointConfig):
-            self.dataloader_checkpoint = DataloaderCheckpointConfig(self.dataloader_checkpoint)
+        dataloader_checkpoint = self.get("dataloader_checkpoint")
+        if not isinstance(dataloader_checkpoint, DataloaderCheckpointConfig):
+            self.dataloader_checkpoint = DataloaderCheckpointConfig(dataloader_checkpoint)
 
 
 class ScoreConfig(chanfig.Config):
@@ -551,19 +549,12 @@ class PerformanceConfig(chanfig.Config):
     peak_flops: Optional[float] = None
 
 
+_STACK_ALIASES = {"auto": "ddp", "torch": "ddp", "graph_runner": "graph", "ds": "deepspeed"}
+
+
 def normalize_stack_name(stack: object) -> str:
     normalized = str(stack or "auto").strip().lower().replace("-", "_")
-    aliases = {
-        "auto": "ddp",
-        "ddp": "ddp",
-        "torch": "ddp",
-        "graph": "graph",
-        "graph_runner": "graph",
-        "deepspeed": "deepspeed",
-        "ds": "deepspeed",
-        "parallel": "parallel",
-    }
-    return aliases.get(normalized, normalized)
+    return _STACK_ALIASES.get(normalized, normalized)
 
 
 NON_SEMANTIC_CONFIG_KEYS: tuple[str, ...] = (
@@ -747,10 +738,6 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
     fsdp: FsdpConfig = FsdpConfig()
     parallel: ParallelConfig = ParallelConfig()
 
-    def __post_init__(self, *args, **kwargs) -> None:
-        super().__post_init__(*args, **kwargs)
-        self.validate()
-
     def post(self) -> None:
         super().post()
         self.validate()
@@ -767,12 +754,6 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0):
             raise ValueError("evaluation.steps must be a positive integer or None for a full split")
 
-    @staticmethod
-    def _semantic_section(section: Any, defaults: chanfig.Config) -> chanfig.NestedDict:
-        if not isinstance(section, Mapping):
-            return chanfig.NestedDict()
-        return defaults.difference(section)
-
     def canonical(self) -> chanfig.NestedDict:
         canonical = chanfig.NestedDict(self.dict())
         stack = normalize_stack_name(canonical.get("stack", "auto"))
@@ -788,9 +769,10 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
                 canonical["ckpt"] = chanfig.NestedDict({"backend": ckpt_backend})
 
         for key, defaults in DEFAULT_FILTERED_CONFIG_SECTIONS:
-            semantic_section = self._semantic_section(canonical.get(key), defaults)
-            if semantic_section:
-                canonical[key] = semantic_section
+            section = canonical.get(key)
+            changes = defaults.difference(section) if isinstance(section, Mapping) else None
+            if changes:
+                canonical[key] = changes
             else:
                 canonical.pop(key, None)
 

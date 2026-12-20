@@ -98,10 +98,7 @@ def get_time_str() -> str:
 def get_git_hash() -> str | None:
     try:
         from git.repo import Repo
-    except Exception:
-        return None
 
-    try:
         repo = Repo(path=os.getcwd(), search_parent_directories=True)
         short_sha = repo.head.commit.hexsha[:8]
     except Exception:
@@ -110,19 +107,16 @@ def get_git_hash() -> str | None:
     if not short_sha:
         return None
 
-    if not bool(repo.is_dirty(untracked_files=False)):
+    if not repo.is_dirty(untracked_files=False):
         return short_sha
 
     diff_content = ""
-    try:
+    with suppress(Exception):
         diff_content = str(repo.git.diff("HEAD", "--binary"))
-    except Exception:
-        diff_content = ""
     if not diff_content:
-        try:
+        diff_content = "dirty"
+        with suppress(Exception):
             diff_content = str(repo.git.status("--porcelain=v1"))
-        except Exception:
-            diff_content = "dirty"
 
     diff_sha = hashlib.sha1(diff_content.encode("utf-8")).hexdigest()[:10]
     return f"{short_sha}-d{diff_sha}"
@@ -131,10 +125,7 @@ def get_git_hash() -> str | None:
 def get_git_diff() -> str | None:
     try:
         from git.repo import Repo
-    except Exception:
-        return None
 
-    try:
         repo = Repo(path=os.getcwd(), search_parent_directories=True)
         return str(repo.git.diff("HEAD", "--binary"))
     except Exception:
