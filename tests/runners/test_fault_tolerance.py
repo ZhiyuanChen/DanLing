@@ -263,7 +263,7 @@ def _port_is_available(port: int) -> bool:
     return True
 
 
-def _require_torchft_fsdp_runtime() -> None:
+def _require_torchft_runtime(stack: str) -> None:
     if importlib.util.find_spec("torchft") is None:
         pytest.skip("torchft is not installed")
     if shutil.which("torchft_lighthouse") is None:
@@ -272,25 +272,16 @@ def _require_torchft_fsdp_runtime() -> None:
         pytest.skip("Local TCP sockets are unavailable in this environment.")
     if not _port_is_available(LIGHTHOUSE_PORT):
         pytest.skip(f"Port {LIGHTHOUSE_PORT} is unavailable for torchft_lighthouse.")
+    if stack == "ddp":
+        if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
+            pytest.skip("Gloo distributed support is unavailable in this PyTorch build.")
+        return
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable in this environment.")
     if torch.cuda.device_count() < 4:
         pytest.skip(f"Expected at least 4 CUDA devices, found {torch.cuda.device_count()}.")
     if not torch.distributed.is_available() or not torch.distributed.is_nccl_available():
         pytest.skip("NCCL distributed support is unavailable in this PyTorch build.")
-
-
-def _require_torchft_ddp_runtime() -> None:
-    if importlib.util.find_spec("torchft") is None:
-        pytest.skip("torchft is not installed")
-    if shutil.which("torchft_lighthouse") is None:
-        pytest.skip("torchft_lighthouse is unavailable")
-    if not can_bind_localhost():
-        pytest.skip("Local TCP sockets are unavailable in this environment.")
-    if not _port_is_available(LIGHTHOUSE_PORT):
-        pytest.skip(f"Port {LIGHTHOUSE_PORT} is unavailable for torchft_lighthouse.")
-    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
-        pytest.skip("Gloo distributed support is unavailable in this PyTorch build.")
 
 
 def _start_lighthouse(repo_root: Path) -> subprocess.Popen[str]:
@@ -324,25 +315,26 @@ def _launch_replica_group(
     repo_root: Path,
     run_dir: Path,
     replica_id: int,
-    visible_devices: str,
-    master_port: int,
+    stack: str,
     steps: int,
     resume: bool,
 ) -> subprocess.Popen[str]:
     env = dict(os.environ)
-    allocated = env.get("CUDA_VISIBLE_DEVICES")
-    if allocated:
-        devices = allocated.split(",")
-        visible_devices = ",".join(devices[int(index)] for index in visible_devices.split(","))
-    env["CUDA_VISIBLE_DEVICES"] = visible_devices
+    if stack == "fsdp":
+        devices = (env.get("CUDA_VISIBLE_DEVICES") or "0,1,2,3").split(",")
+        start = 2 * replica_id
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(devices[start : start + 2])
+        worker = "fault_tolerance_worker.py"
+    else:
+        worker = "fault_tolerance_torch_worker.py"
     env["TORCHFT_LIGHTHOUSE"] = f"http://127.0.0.1:{LIGHTHOUSE_PORT}"
     cmd = [
         sys.executable,
         "-m",
         "torch.distributed.run",
         "--nproc_per_node=2",
-        f"--master_port={master_port}",
-        str(repo_root / "tests" / "runners" / "integration" / "workers" / "fault_tolerance_worker.py"),
+        f"--master_port={find_free_port()}",
+        str(repo_root / "tests" / "runners" / "integration" / "workers" / worker),
         "--run-dir",
         str(run_dir),
         "--replica-id",
@@ -364,26 +356,12 @@ def _launch_replica_group(
     )
 
 
-def _run_replica_groups(*, repo_root: Path, run_dir: Path, steps: int, resume: bool) -> None:
+def _run_replica_groups(*, repo_root: Path, run_dir: Path, stack: str, steps: int, resume: bool) -> None:
     procs = [
         _launch_replica_group(
-            repo_root=repo_root,
-            run_dir=run_dir,
-            replica_id=0,
-            visible_devices="0,1",
-            master_port=find_free_port(),
-            steps=steps,
-            resume=resume,
-        ),
-        _launch_replica_group(
-            repo_root=repo_root,
-            run_dir=run_dir,
-            replica_id=1,
-            visible_devices="2,3",
-            master_port=find_free_port(),
-            steps=steps,
-            resume=resume,
-        ),
+            repo_root=repo_root, run_dir=run_dir, replica_id=replica_id, stack=stack, steps=steps, resume=resume
+        )
+        for replica_id in (0, 1)
     ]
     outputs: list[str] = []
     try:
@@ -398,86 +376,9 @@ def _run_replica_groups(*, repo_root: Path, run_dir: Path, steps: int, resume: b
                 f"replica_group={index} returncode={returncode}\n{stdout}" for index, returncode, stdout in failed
             )
             raise AssertionError(f"fault-tolerance replica groups failed:\n{failure_text}")
-    finally:
-        for process in procs:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
-
-
-def _launch_torch_replica_group(
-    *,
-    repo_root: Path,
-    run_dir: Path,
-    replica_id: int,
-    master_port: int,
-    steps: int,
-    resume: bool,
-) -> subprocess.Popen[str]:
-    env = dict(os.environ)
-    env["TORCHFT_LIGHTHOUSE"] = f"http://127.0.0.1:{LIGHTHOUSE_PORT}"
-    cmd = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--nproc_per_node=2",
-        f"--master_port={master_port}",
-        str(repo_root / "tests" / "runners" / "integration" / "workers" / "fault_tolerance_torch_worker.py"),
-        "--run-dir",
-        str(run_dir),
-        "--replica-id",
-        str(replica_id),
-        "--group-size",
-        "2",
-        "--steps",
-        str(steps),
-    ]
-    if resume:
-        cmd.append("--resume")
-    return subprocess.Popen(
-        cmd,
-        cwd=repo_root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-
-
-def _run_torch_replica_groups(*, repo_root: Path, run_dir: Path, steps: int, resume: bool) -> None:
-    procs = [
-        _launch_torch_replica_group(
-            repo_root=repo_root,
-            run_dir=run_dir,
-            replica_id=0,
-            master_port=find_free_port(),
-            steps=steps,
-            resume=resume,
-        ),
-        _launch_torch_replica_group(
-            repo_root=repo_root,
-            run_dir=run_dir,
-            replica_id=1,
-            master_port=find_free_port(),
-            steps=steps,
-            resume=resume,
-        ),
-    ]
-    outputs: list[str] = []
-    try:
-        for process in procs:
-            stdout, _ = process.communicate(timeout=300)
-            outputs.append(stdout)
-        failed = [
-            (index, process.returncode, outputs[index]) for index, process in enumerate(procs) if process.returncode
-        ]
-        if failed:
-            failure_text = "\n\n".join(
-                f"replica_group={index} returncode={returncode}\n{stdout}" for index, returncode, stdout in failed
-            )
-            raise AssertionError(f"fault-tolerance replica groups failed:\n{failure_text}")
-        statuses = [json.loads((run_dir / f"ft-status-replica-{index}.json").read_text()) for index in (0, 1)]
-        torch.testing.assert_close(torch.tensor(statuses[0]["weights"]), torch.tensor(statuses[1]["weights"]))
+        if stack == "ddp":
+            statuses = [json.loads((run_dir / f"ft-status-replica-{index}.json").read_text()) for index in (0, 1)]
+            torch.testing.assert_close(torch.tensor(statuses[0]["weights"]), torch.tensor(statuses[1]["weights"]))
     finally:
         for process in procs:
             if process.poll() is None:
@@ -486,71 +387,25 @@ def _run_torch_replica_groups(*, repo_root: Path, run_dir: Path, steps: int, res
 
 
 class TestIntegration:
-    def test_fsdp_resume(self, tmp_path: Path) -> None:
-        _require_torchft_fsdp_runtime()
-        repo_root = Path(__file__).resolve().parents[2]
-        run_dir = tmp_path / "ft-fsdp-smoke"
-
-        lighthouse = _start_lighthouse(repo_root)
-        try:
-            _run_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=1, resume=False)
-            _run_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=2, resume=True)
-        finally:
-            if lighthouse.poll() is None:
-                lighthouse.terminate()
-                lighthouse.wait(timeout=10)
-
-        checkpoint_dir = run_dir / "checkpoints"
-        latest_target = Path(TorchDistributedCheckpointManager.resolve_checkpoint_path(checkpoint_dir / "latest"))
-        assert (latest_target / ".metadata").is_file()
-        assert any((checkpoint_dir / "dataloader-replica-0").iterdir())
-        assert any((checkpoint_dir / "dataloader-replica-1").iterdir())
-
-        for replica_id in (0, 1):
-            status_path = run_dir / f"ft-status-replica-{replica_id}.json"
-            assert status_path.is_file()
-            status = json.loads(status_path.read_text(encoding="utf-8"))
-            assert status["global_step"] == 2
-            assert status["remaining_batches"] == 2
-
-    def test_torch_resume(self, tmp_path: Path) -> None:
-        _require_torchft_ddp_runtime()
-        repo_root = Path(__file__).resolve().parents[2]
-        run_dir = tmp_path / "ft-ddp-smoke"
-
-        lighthouse = _start_lighthouse(repo_root)
-        try:
-            _run_torch_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=1, resume=False)
-            _run_torch_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=2, resume=True)
-        finally:
-            if lighthouse.poll() is None:
-                lighthouse.terminate()
-                lighthouse.wait(timeout=10)
-
-        checkpoint_dir = run_dir / "checkpoints"
-        latest_target = Path(TorchDistributedCheckpointManager.resolve_checkpoint_path(checkpoint_dir / "latest"))
-        assert (latest_target / ".metadata").is_file()
-        assert any((checkpoint_dir / "dataloader-replica-0").iterdir())
-        assert any((checkpoint_dir / "dataloader-replica-1").iterdir())
-
-        for replica_id in (0, 1):
-            status_path = run_dir / f"ft-status-replica-{replica_id}.json"
-            assert status_path.is_file()
-            status = json.loads(status_path.read_text(encoding="utf-8"))
-            assert status["global_step"] == 2
-            assert status["remaining_batches"] == 2
-
-    def test_torch_restarts(self, tmp_path: Path) -> None:
-        _require_torchft_ddp_runtime()
-        repo_root = Path(__file__).resolve().parents[2]
-        run_dir = tmp_path / "ft-ddp-restart-soak"
-
-        lighthouse = _start_lighthouse(repo_root)
-        try:
-            _run_torch_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=1, resume=False)
+    @pytest.mark.parametrize(
+        ("stack", "resume_steps"),
+        [
+            pytest.param("fsdp", (2,), id="fsdp"),
+            pytest.param("ddp", (2,), id="ddp"),
             # A completed-budget resume still performs final full/model saves.
-            for steps in (1, 2, 3, 4):
-                _run_torch_replica_groups(repo_root=repo_root, run_dir=run_dir, steps=steps, resume=True)
+            pytest.param("ddp", (1, 2, 3, 4), id="ddp-restarts"),
+        ],
+    )
+    def test_replica_resume(self, tmp_path: Path, stack: str, resume_steps: tuple[int, ...]) -> None:
+        _require_torchft_runtime(stack)
+        repo_root = Path(__file__).resolve().parents[2]
+        run_dir = tmp_path / f"ft-{stack}"
+
+        lighthouse = _start_lighthouse(repo_root)
+        try:
+            _run_replica_groups(repo_root=repo_root, run_dir=run_dir, stack=stack, steps=1, resume=False)
+            for steps in resume_steps:
+                _run_replica_groups(repo_root=repo_root, run_dir=run_dir, stack=stack, steps=steps, resume=True)
         finally:
             if lighthouse.poll() is None:
                 lighthouse.terminate()
@@ -559,12 +414,10 @@ class TestIntegration:
         checkpoint_dir = run_dir / "checkpoints"
         latest_target = Path(TorchDistributedCheckpointManager.resolve_checkpoint_path(checkpoint_dir / "latest"))
         assert (latest_target / ".metadata").is_file()
-        assert any((checkpoint_dir / "dataloader-replica-0").iterdir())
-        assert any((checkpoint_dir / "dataloader-replica-1").iterdir())
-
         for replica_id in (0, 1):
+            assert any((checkpoint_dir / f"dataloader-replica-{replica_id}").iterdir())
             status_path = run_dir / f"ft-status-replica-{replica_id}.json"
             assert status_path.is_file()
             status = json.loads(status_path.read_text(encoding="utf-8"))
-            assert status["global_step"] == 4
-            assert status["remaining_batches"] == 0
+            assert status["global_step"] == resume_steps[-1]
+            assert status["remaining_batches"] == 4 - resume_steps[-1]

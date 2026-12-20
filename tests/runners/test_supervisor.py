@@ -25,6 +25,7 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -34,21 +35,23 @@ from danling.runners.checkpoints import TorchDistributedCheckpointManager
 from tests.runners.distributed import can_bind_localhost, find_free_port
 
 
-def test_gc_lifecycle(tmp_path: Path, runner_factory) -> None:
+@pytest.mark.parametrize(("enabled", "disable_automatic"), [(True, True), (False, True), (True, False)])
+def test_gc_lifecycle(runner_factory, enabled, disable_automatic) -> None:
     originally_enabled = python_gc.isenabled()
-    python_gc.enable()
-
-    runner = runner_factory({"gc": {"interval": 4}})
+    config = {"gc": {"interval": 4, "disable_automatic": disable_automatic}}
     try:
-        assert python_gc.isenabled() is False
+        if enabled:
+            python_gc.enable()
+        else:
+            python_gc.disable()
+        with closing(runner_factory(config)):
+            assert python_gc.isenabled() is (enabled and not disable_automatic)
+        assert python_gc.isenabled() is enabled
     finally:
-        runner.close()
         if originally_enabled:
             python_gc.enable()
         else:
             python_gc.disable()
-
-    assert python_gc.isenabled() is originally_enabled
 
 
 def test_heartbeat_lifecycle(runner_factory):
@@ -109,6 +112,14 @@ def test_sigterm_checkpoint(tmp_path, runner_factory):
     checkpoint = torch.load(Path(runner.workspace.checkpoint_dir) / "latest.pth", weights_only=False)
     assert checkpoint["state"]["train"]["global_step"] == 3
     assert runner.checkpoint_manager.close(timeout=1.0)
+
+
+def test_repeated_sigterm_exits(runner_factory):
+    runner = runner_factory()
+    runner.supervisor.request_shutdown(signal.SIGTERM, None)
+    with pytest.raises(SystemExit) as error:
+        runner.supervisor.request_shutdown(signal.SIGTERM, None)
+    assert error.value.code == 128 + signal.SIGTERM
 
 
 def _require_gloo_subprocess_runtime() -> None:
