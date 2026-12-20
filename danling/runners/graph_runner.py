@@ -100,8 +100,6 @@ class GraphRunner(TorchRunner):
         self.model = self.materialize_model_values(self.model)
         if self.fp8_enabled:
             self.apply_fp8_module_policy_to_model_parts()
-        if self.ema is not None:
-            self.ema = self.ema.to(self.device)
 
     def _model_artifact_signature(self) -> dict[str, Any]:
         if self.model is None:

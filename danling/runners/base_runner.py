@@ -42,7 +42,12 @@ try:
 except ImportError:
     np_random = None  # type: ignore[assignment]
 
-from .checkpoints import CheckpointManager, FileCheckpointManager, storage_failure_name
+from .checkpoints import (
+    CheckpointManager,
+    FileCheckpointManager,
+    TorchDistributedCheckpointManager,
+    storage_failure_name,
+)
 from .config import RunnerConfig
 from .fault_tolerance import FaultTolerance
 from .state import RunnerElasticState, RunnerRNGState, RunnerState, RunnerTrainState
@@ -1314,10 +1319,9 @@ class BaseRunner(metaclass=MetaRunner):
         if self.model is None:
             raise ValueError("cannot load pretrained weights: model is not initialized")
 
-        ckpt = self.read_checkpoint(checkpoint, *args, **kwargs)
-        if ckpt.get("ema") is not None:
-            self.load_model(ckpt["ema"], *args, **kwargs)
-        elif "model" in ckpt:
+        source = kwargs.pop("_restore_source", checkpoint)
+        ckpt = CheckpointManager.model_only_payload(self.read_checkpoint(checkpoint, *args, **kwargs))
+        if "model" in ckpt:
             self.load_model(ckpt["model"], *args, **kwargs)
         elif "model_parts" in ckpt:
             self.load_model(ckpt["model_parts"], *args, **kwargs)
@@ -1326,13 +1330,10 @@ class BaseRunner(metaclass=MetaRunner):
                 "cannot load pretrained weights: checkpoint has no EMA or model state\n"
                 "Use `load_checkpoint` for full checkpoint restore instead of `load_pretrained`"
             )
-        if isinstance(checkpoint, (str, bytes, os.PathLike)):
-            self.config.pretrained = os.fsdecode(checkpoint)
-        else:
-            self.config.pretrained = None
+        self.config.pretrained = None if isinstance(source, Mapping) else os.fsdecode(source)
         self.log_restore_summary(
             kind="pretrained",
-            source=checkpoint,
+            source=source,
             optimizer="skipped",
             scheduler="skipped",
         )
@@ -1366,7 +1367,7 @@ class BaseRunner(metaclass=MetaRunner):
         if isinstance(checkpoint, Mapping):
             ckpt = checkpoint
         elif isinstance(checkpoint, (bytes, str, os.PathLike)):
-            checkpoint_id = os.fspath(checkpoint)
+            checkpoint_id = TorchDistributedCheckpointManager.resolve_checkpoint_path(checkpoint)
             if os.path.isfile(checkpoint_id):
                 kwargs.update(map_location="cpu", weights_only=False)
                 ckpt = load(checkpoint, *args, **kwargs)
@@ -1375,7 +1376,7 @@ class BaseRunner(metaclass=MetaRunner):
                 # is written alongside the sharded state as ``runner.yaml`` -- readable without a process
                 # group -- so read it directly instead of requiring the caller to preselect the backend
                 # runner class before the stack is even known.
-                runner_yaml = os.path.join(os.fsdecode(checkpoint_id), "runner.yaml")
+                runner_yaml = os.path.join(checkpoint_id, "runner.yaml")
                 if not os.path.isfile(runner_yaml):
                     raise ValueError(f"cannot read config from DCP checkpoint {checkpoint_id!r}: missing 'runner.yaml'")
                 return RunnerConfig.from_yaml(runner_yaml)

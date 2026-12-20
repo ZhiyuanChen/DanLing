@@ -184,6 +184,18 @@ def test_identity_ignores_ft_runtime() -> None:
     assert config_a.fingerprint() == config_b.fingerprint()
 
 
+@pytest.mark.parametrize("options", [{"decay": 1.1}, {"update_every": 0}, {"update_every": 1.5}])
+def test_invalid_ema(options):
+    with pytest.raises(ValueError, match="ema"):
+        RunnerConfig({"ema": options})
+
+
+def test_ema_roundtrip() -> None:
+    config = RunnerConfig(ema={"enabled": True, "update_every": 8})
+    restored = RunnerConfig.from_yamls(config.yamls())
+    assert restored.ema == config.ema
+
+
 def test_exposes_runtime_sections() -> None:
     config = RunnerConfig()
     assert config.score.mode is None

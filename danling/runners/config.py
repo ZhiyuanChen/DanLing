@@ -228,6 +228,21 @@ class ScoreConfig(chanfig.Config):
     patience: Union[int, float] = float("inf")
 
 
+class EmaConfig(chanfig.Config):
+    """Moving average of the model after successful optimizer steps.
+
+    The first update copies the model. With warmup, the decay grows as
+    `1 - step ** (-2/3)` up to the configured decay.
+    """
+
+    enabled: bool = False
+    decay: float = 0.9999
+    warmup: bool = False
+    # Preserve fractional input until validation instead of truncating it.
+    update_every: Union[int, float] = 1
+    use_buffers: bool = False
+
+
 class EvaluationConfig(chanfig.Config):
     """Optional validation during training.
 
@@ -581,6 +596,7 @@ DEFAULT_FILTERED_CONFIG_SECTIONS: tuple[tuple[str, chanfig.Config], ...] = (
     ("optim", OptimizerConfig()),
     ("sched", SchedulerConfig()),
     ("fp8", Fp8Config()),
+    ("ema", EmaConfig()),
     ("dataloader", DataloaderConfig()),
     ("compile", CompileConfig()),
     ("performance", PerformanceConfig()),
@@ -633,7 +649,7 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
     Nested sections:
         `optim`, `sched`, `score`, `evaluation`, `workspace`, `logging`, `tensorboard`,
         `wandb`, `mlflow`, `ft`, `compile`, `dist`, `gc`, `profiling`, `heartbeat`,
-        `ckpt`, `dataloader`, `performance`, `activation_checkpoint`,
+        `ckpt`, `dataloader`, `ema`, `performance`, `activation_checkpoint`,
         `fsdp`, and `parallel`.
 
     Examples:
@@ -713,6 +729,7 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
     optim: Optional[OptimizerConfig]
     sched: Optional[SchedulerConfig]
     fp8: Fp8Config = Fp8Config()
+    ema: EmaConfig = EmaConfig()
     deepspeed: Optional[Mapping[str, Any]] = None
 
     score: ScoreConfig = ScoreConfig()
@@ -738,6 +755,13 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
     fsdp: FsdpConfig = FsdpConfig()
     parallel: ParallelConfig = ParallelConfig()
 
+    @classmethod
+    def from_dict(cls, obj: Mapping | Sequence) -> Any:
+        """Merge settings into the declared sections without nesting runner defaults."""
+        if isinstance(obj, Mapping):
+            return cls().merge(obj)
+        return super().from_dict(obj)
+
     def post(self) -> None:
         super().post()
         self.validate()
@@ -747,6 +771,15 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
             raise ValueError("`score.mode` must be 'min', 'max', or None")
         if self.steps is not None and self.epochs is not None:
             raise ValueError("`steps` and `epochs` are mutually exclusive; set only one training boundary")
+        unknown = self.ema.keys() - EmaConfig.__annotations__.keys()
+        if unknown:
+            raise ValueError(f"Unsupported EMA options: {', '.join(sorted(unknown))}")
+        if not 0 <= self.ema.decay <= 1:
+            raise ValueError("ema.decay must be between 0 and 1")
+        every = self.ema.update_every
+        if isinstance(every, bool) or every < 1 or every % 1 != 0:
+            raise ValueError("ema.update_every must be a positive integer")
+        self.ema.update_every = int(every)
         interval = self.evaluation.interval
         if isinstance(interval, bool) or not isinstance(interval, int) or interval < 0:
             raise ValueError("evaluation.interval must be a non-negative integer")
@@ -768,6 +801,8 @@ class RunnerConfig(chanfig.Config):  # pylint: disable=too-many-instance-attribu
             if ckpt_backend != "auto":
                 canonical["ckpt"] = chanfig.NestedDict({"backend": ckpt_backend})
 
+        if not self.ema.enabled:
+            canonical.pop("ema", None)
         for key, defaults in DEFAULT_FILTERED_CONFIG_SECTIONS:
             section = canonical.get(key)
             changes = defaults.difference(section) if isinstance(section, Mapping) else None

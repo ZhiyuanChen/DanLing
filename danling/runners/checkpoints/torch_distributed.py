@@ -637,17 +637,23 @@ class TorchDistributedCheckpointManager(CheckpointManager):
     def load_model_checkpoint(self, checkpoint: bytes | str | os.PathLike) -> dict[str, Any]:
         checkpoint_id = self._resolve_checkpoint_id(checkpoint)
         state = dict(self.build_model_checkpoint_payload())
+        metadata = dcp.FileSystemReader(checkpoint_id).read_metadata()
         parts = getattr(self.runner, "model_parts", None) or ()
         if len(parts) == 1 and "model" in state:
             prefixes = {name.split(".", 1)[0] for name in state["model"]}
             if len(prefixes) == 1 and next(iter(prefixes)).startswith("stage_"):
                 prefix = next(iter(prefixes)) + "."
-                metadata = dcp.FileSystemReader(checkpoint_id).read_metadata()
                 if not any(key.startswith("model." + prefix) for key in metadata.state_dict_metadata):
                     state["model"] = {name[len(prefix) :]: value for name, value in state["model"].items()}
+        # Full checkpoints contain the online model and the native averaging state.
+        # Model-only exports already store the inference weights under model.
+        if "ema.n_averaged" in metadata.state_dict_metadata:
+            state["ema"] = {"module": state.pop("model")}
         no_dist = not (dist.is_available() and dist.is_initialized())
         dcp.load(state, checkpoint_id=checkpoint_id, no_dist=no_dist)
-        return dict(state)
+        if "ema" in state:
+            state["model"] = state.pop("ema")["module"]
+        return state
 
     def close(self, timeout: float | None = None) -> bool:
         drained = False

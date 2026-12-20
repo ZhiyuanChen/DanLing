@@ -41,6 +41,7 @@ from torch import distributed as dist
 from torch import nn, optim, utils
 from torch.backends import cudnn
 from torch.nn.utils import clip_grad_value_
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from torchdata.stateful_dataloader import Stateful, StatefulDataLoader
 from torchdata.stateful_dataloader.sampler import BatchSampler as StatefulBatchSampler
 from torchdata.stateful_dataloader.sampler import RandomSampler as StatefulRandomSampler
@@ -163,7 +164,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
     Attributes:
         model: Local model module after materialization (possibly DDP-wrapped).
-        ema: Optional EMA model, or an eval-only shadow model without `update()`.
+        ema: PyTorch `AveragedModel` used for evaluation and inference when enabled.
         criterion: Loss callable used by default train/evaluate steps.
         optimizer: Optimizer used by the runner or backend engine.
         scheduler: Optional LR scheduler.
@@ -176,7 +177,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     """
 
     model: nn.Module
-    ema: nn.Module | None = None
+    ema: AveragedModel | None = None
     criterion: Callable | None = None
     optimizer: optim.Optimizer | None = None
     scheduler: Any | None = None
@@ -245,6 +246,13 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         self.build_optimizer()
         self.build_scheduler()
         self._finalize_runtime_components()
+        if self.config.ema.enabled:
+            self.ema = AveragedModel(
+                self.unwrap(self.model),
+                device=self.device,
+                multi_avg_fn=get_ema_multi_avg_fn(self.config.ema.decay),
+                use_buffers=self.config.ema.use_buffers,
+            ).requires_grad_(False)
         sched_cfg = self._get_scheduler_config()
         interval = sched_cfg.get("interval") if sched_cfg is not None else None
         monitor = sched_cfg.get("monitor") if sched_cfg is not None else None
@@ -715,29 +723,15 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         return torch.amp.GradScaler(device=self.device.type)
 
     def update_ema(self) -> None:
-        """Update EMA weights after a successful optimizer step."""
-
-        if self.ema is None:
+        """Refresh the shadow after a successful optimizer step."""
+        step = self.train_state.global_step
+        if self.ema is None or (step - 1) % self.config.ema.update_every:
             return
-        if self.model is None:
-            raise ValueError("cannot update EMA: model is not initialized")
-        update = getattr(self.ema, "update", None)
-        if update is None:
-            return
-        if not callable(update):
-            raise TypeError(
-                "EMA module has an `update` attribute but it is not callable; "
-                "implement `ema.update(model)`, remove the attribute, or override `update_ema()`."
-            )
-        update(self.unwrap(self.model))
-
-    def validate_ema_update_contract(self) -> None:
-        update = None if self.ema is None else getattr(self.ema, "update", None)
-        if update is not None and not callable(update):
-            raise TypeError(
-                "EMA module has an `update` attribute but it is not callable; "
-                "implement `ema.update(model)`, remove the attribute, or override `update_ema()`."
-            )
+        if self.config.ema.warmup:
+            # Count optimizer steps, including those between EMA samples.
+            decay = min(self.config.ema.decay, 1 - step ** (-2 / 3))
+            self.ema.multi_avg_fn = get_ema_multi_avg_fn(decay)
+        self.ema.update_parameters(self.unwrap(self.model))
 
     def _record_grad_norm(self, grad_norm: float | None) -> None:
         if grad_norm is not None:
@@ -884,8 +878,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         **Side effects:** moves `self.model` to `self.device`; applies FP8
         module policy when `self.fp8_enabled`; compiles via
         `self.compiler.compile(...)`; wraps with `DistributedDataParallel` for
-        world size > 1 under the same configured DDP-optimizer context. Moves
-        `self.ema` to device when EMA is bound.
+        world size > 1 under the same configured DDP-optimizer context.
 
         !!! danger "Do not"
             - Build the optimizer or scheduler here; they run after this
@@ -923,9 +916,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                     static_graph=bool(self.config.ddp.static_graph),
                 )
         self.model = model
-
-        if self.ema is not None:
-            self.ema = self.ema.to(self.device)
 
     def unwrap(self, model: nn.Module) -> nn.Module:
         """Return the native module beneath compile and data-parallel wrappers."""
@@ -2390,7 +2380,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
                 "set `self.optimizer`, implement `build_optimizer()`, or override `optimizer_step()`"
             )
 
-        self.validate_ema_update_contract()
         self._begin_optimizer_window()
         context = self.diagnostics.span("checkpoint.staging_wait") if self.diagnostics is not None else nullcontext()
         with context:
@@ -2423,10 +2412,10 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         grad_norm = self._clip_optimizer_gradients(max_grad_value=max_grad_value, max_grad_norm=max_grad_norm)
         self._record_grad_norm(grad_norm)
         self._optimizer_step_and_zero_grad()
-        self.update_ema()
 
         self._reset_accumulation_normalization()
         self.train_state.global_step += 1
+        self.update_ema()
         self._step_profiler()
         self._maybe_reduce_train_process_group_timeout()
         self.supervisor.maybe_collect_garbage(self.train_state.global_step, scope="train")
@@ -3573,30 +3562,19 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     # dispatch is owned by `checkpoint_manager.is_collective`.
 
     def load_pretrained(self, checkpoint: Mapping | bytes | str | os.PathLike, *args, **kwargs) -> None:
-        if not isinstance(checkpoint, Mapping) and str(self.config.get("ckpt.backend")).lower() == "dcp":
-            checkpoint_path = os.fsdecode(checkpoint)
-            if checkpoint_path.endswith(".pointer") or not os.path.isfile(checkpoint_path):
-                ckpt = self.checkpoint_manager.load_model_checkpoint(checkpoint)
-                if ckpt.get("ema") is not None:
-                    self.load_model(ckpt["ema"], *args, **kwargs)
-                elif "model" in ckpt:
-                    self.load_model(ckpt["model"], *args, **kwargs)
-                elif "model_parts" in ckpt:
-                    self.load_model(ckpt["model_parts"], *args, **kwargs)
-                else:
-                    raise ValueError(
-                        "cannot load pretrained weights: checkpoint has no EMA or model state\n"
-                        "Use `load_checkpoint` for full checkpoint restore instead of `load_pretrained`"
-                    )
-                self.config.pretrained = os.fsdecode(checkpoint)
-                self.log_restore_summary(
-                    kind="pretrained",
-                    source=checkpoint,
-                    optimizer="skipped",
-                    scheduler="skipped",
-                )
-                return
-        super().load_pretrained(checkpoint, *args, **kwargs)
+        source = checkpoint
+        if not isinstance(checkpoint, Mapping) and self.config.ckpt.backend == "dcp":
+            path = os.fsdecode(checkpoint)
+            if path.endswith(".pointer") or not os.path.isfile(path):
+                checkpoint = self.checkpoint_manager.load_model_checkpoint(checkpoint)
+        super().load_pretrained(checkpoint, *args, _restore_source=source, **kwargs)
+        self._reset_ema()
+
+    def _reset_ema(self) -> None:
+        """Start averaging from newly imported weights without inheriting a training counter."""
+        if self.ema is not None:
+            self.ema.module.load_state_dict(self.unwrap(self.model).state_dict())
+            self.ema.n_averaged.zero_()
 
     def read_checkpoint(self, checkpoint: Mapping | bytes | str | os.PathLike, *args, **kwargs) -> Mapping[str, Any]:
         """Read checkpoint payload from mapping/file/DCP directory input."""
@@ -3609,22 +3587,6 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         ):
             return self.checkpoint_manager.load_checkpoint(checkpoint)
         return super().read_checkpoint(checkpoint, *args, **kwargs)
-
-    @classmethod
-    def read_config(
-        cls,
-        checkpoint: Mapping | bytes | str | os.PathLike,
-        *args,
-        **kwargs,
-    ) -> RunnerConfig:
-        """Read runner config from checkpoint payload, including DCP directory inputs."""
-        if isinstance(checkpoint, Mapping):
-            return super().read_config(checkpoint, *args, **kwargs)
-
-        if TorchDistributedCheckpointManager.is_checkpoint_path(checkpoint):
-            return TorchDistributedCheckpointManager.read_config(checkpoint)
-
-        return super().read_config(checkpoint, *args, **kwargs)
 
     @property
     def device(self) -> torch.device:

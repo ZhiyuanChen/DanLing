@@ -1260,6 +1260,11 @@ class TestParallelRunnerParallelization:
 
 class TestParallelRunnerPipelineBinding:
 
+    def test_pipeline_rejects_ema(self, tmp_path):
+        config = {"workspace.root": str(tmp_path), "ema.enabled": True, **_parallel_config(pipeline=16)}
+        with pytest.raises(NotImplementedError, match="EMA"):
+            TinyParallelRunner(config)
+
     def test_model_parallelize_hook(self) -> None:
         class ParallelizableLinear(nn.Linear):
             def __init__(self) -> None:

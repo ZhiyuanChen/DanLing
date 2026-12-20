@@ -95,7 +95,7 @@ class DeepSpeedRunner(TorchRunner):
         Raises:
             ValueError: `self.model` is not initialized.
 
-        **Side effects:** moves the model and optional EMA module to
+        **Side effects:** moves the model to
         `self.device`, applies FP8 policy when enabled, and compiles the model.
         DeepSpeed wrapping happens later in the engine-finalization step.
 
@@ -111,9 +111,6 @@ class DeepSpeedRunner(TorchRunner):
         if self.fp8_enabled:
             self.apply_fp8_module_policy_to_model_parts()
         self.model = self.compile_model(self.model)
-
-        if self.ema is not None:
-            self.ema = self.ema.to(self.device)
 
     def get_deepspeed_config(self) -> dict[str, Any]:
         """
@@ -240,7 +237,6 @@ class DeepSpeedRunner(TorchRunner):
         normalization, runner state, profiler, timeout, and supervisor state in sync.
         """
         self.checkpoint_manager.maybe_wait_for_staging()
-        self.validate_ema_update_contract()
         grad_scale = self._gradient_scale_for_step()
         if self._accumulation_is_empty():
             self.model.zero_grad()
@@ -484,8 +480,7 @@ class DeepSpeedRunner(TorchRunner):
         scheduler_status = "skipped"
         if client_state is not None:
             BaseRunner.load_state_dict(self, client_state)
-            if self.ema is not None and client_state.get("ema") is not None:
-                self.load_ema(client_state["ema"], *args, **kwargs)
+            self.load_ema(client_state.get("ema"), *args, **kwargs)
             if self._runner_owns_scheduler and client_state.get("scheduler") is not None:
                 self.load_scheduler(client_state["scheduler"], *args, **kwargs)
                 scheduler_status = "restored"
@@ -525,7 +520,7 @@ class DeepSpeedRunner(TorchRunner):
         updates `config.pretrained`. Optimizer, scheduler, dataloaders, and
         runner progress are untouched.
         """
-        if isinstance(checkpoint, Mapping):
+        if isinstance(checkpoint, Mapping) or os.fsdecode(checkpoint).endswith(".pth"):
             return super().load_pretrained(checkpoint, *args, **kwargs)
 
         checkpoint_dir, checkpoint_tag = self._resolve_deepspeed_checkpoint(checkpoint)
@@ -536,7 +531,8 @@ class DeepSpeedRunner(TorchRunner):
         )
 
         if client_state is not None and client_state.get("ema") is not None:
-            self.load_model(client_state["ema"], *args, **kwargs)
+            self.load_model(self.checkpoint_manager.model_only_payload(client_state)["model"], *args, **kwargs)
+        self._reset_ema()
 
         self.config.pretrained = os.fsdecode(checkpoint)
         self.log_restore_summary(
