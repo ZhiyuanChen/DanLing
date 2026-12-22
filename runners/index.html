@@ -1558,12 +1558,11 @@ training stages and currently do not support EMA.</p>
 <h2 id="loss-reduction-and-clipping">Loss reduction and clipping<a class="headerlink" href="#loss-reduction-and-clipping" title="Permanent link">&para;</a></h2>
 <p>A criterion can return a scalar or a <code>danling.runners.Loss</code>. The runner adds
 numerators across microbatches and ranks and divides once per optimizer update.
-Evaluation uses the same contributions. Built-in mean losses count their
-actual observations. CE and NLL count valid labels or their class weights
-after aligning labels with the prediction. An unknown scalar mean counts as
-one observation per microbatch. For targetless scalar means, an input
-<code>attention_mask</code> supplies the valid token count. An explicit <code>Loss</code> owns
-its reduction regardless of the input mask.</p>
+Evaluation uses the same contributions. Built-in PyTorch losses run with
+<code>reduction="none"</code> and sum their elements. CE and NLL count valid labels or
+their class weights after aligning labels with the prediction. Any other
+scalar mean counts the elements of its target, or one observation per
+microbatch without a target. An explicit <code>Loss</code> owns its reduction.</p>
 <p>For a custom objective, return its additive terms directly from the criterion
 or override <code>compute_loss(pred, target)</code> on the runner. Migrate subclasses that
 overrode <code>_compute_loss</code> or <code>_get_loss_reduction</code> to this method. The returned
@@ -1588,7 +1587,7 @@ overrode <code>_compute_loss</code> or <code>_get_loss_reduction</code> to this 
 <li><code>Loss(total)</code> accumulates a sum. <code>Loss(total, weight)</code> contributes to a mean.
   A zero weight can still have a numerator, as in class-weighted label smoothing.
   Use <code>active=False</code> to discard both the value and the gradient.</li>
-<li>Batch metadata <code>loss_normalizer</code> or an override of <code>_get_loss_normalizer(data)</code>
+<li>The batch key <code>loss_normalizer</code> or an override of <code>_get_loss_normalizer(data)</code>
   assigns a weight to the batch mean or a denominator to a summed loss.
   An explicit zero discards the batch. For a pipeline with a prediction-dependent
   denominator, supply the contribution on each microbatch and omit the override.</li>
