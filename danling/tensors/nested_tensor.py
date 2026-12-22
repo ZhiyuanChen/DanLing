@@ -2965,7 +2965,7 @@ class NestedTensor(torch.Tensor):
                         if self._element_shapes is not None
                         else _layout_scalar(self._physical_shape[index, dim])
                     )
-                    torch._check_is_size(extent)
+                    torch._check(extent >= 0)
                     extents.append(extent)
                 length = math.prod(extents)
                 torch._assert_async(self._offsets[index + 1] - self._offsets[index] == length)
@@ -2987,8 +2987,8 @@ class NestedTensor(torch.Tensor):
                 start = _layout_scalar(self._offsets[index])
                 if ragged_rank == 1:
                     length = _layout_scalar(self._offsets[index + 1] - self._offsets[index])
-                torch._check_is_size(start)
-                torch._check_is_size(length)
+                torch._check(start >= 0)
+                torch._check(length >= 0)
                 torch._check(start <= values.shape[0])
                 # Narrow checks the endpoint directly; separate bounds do not
                 # propagate through products of symbolic ragged extents.

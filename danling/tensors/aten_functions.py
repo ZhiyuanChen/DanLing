@@ -7672,7 +7672,7 @@ def flatten(func, args, kwargs, *, raw_output=False, values=None):
                 from .nested_tensor import _layout_scalar
 
                 maximum = _layout_scalar(merged.max())
-                torch._check_is_size(maximum)
+                torch._check(maximum >= 0)
                 max_length_binding = merged.new_zeros(()).expand(maximum)
                 physical_dims = list(source._max_physical_dims())
                 physical_dims[start_adj : end_adj + 1] = [maximum]
