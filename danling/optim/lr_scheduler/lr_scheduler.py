@@ -161,7 +161,9 @@ class LRScheduler(lr_scheduler._LRScheduler):  # pylint: disable=protected-acces
     def strategies(self):
         return {
             name: method
-            for name, method in vars(type(self)).items()
+            for cls in reversed(type(self).__mro__)
+            if issubclass(cls, LRScheduler)
+            for name, method in vars(cls).items()
             if callable(method) and not name.startswith("_") and name != "get_lr"
         }
 

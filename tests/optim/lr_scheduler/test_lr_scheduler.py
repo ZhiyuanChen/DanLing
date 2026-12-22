@@ -55,6 +55,20 @@ class TestLRScheduler:
             scheduler.step()
         assert rates == expected
 
+    def test_subclass(self, optimizer):
+        class StepScheduler(LRScheduler):
+            def halfway(self, progress):
+                return float(progress >= 0.5)
+
+        scheduler = StepScheduler(optimizer, total_steps=10, warmup_steps=0, cooldown_steps=0, method="halfway")
+        rates = []
+        for _ in range(10):
+            rates.append(scheduler.get_lr()[0])
+            optimizer.step()
+            scheduler.step()
+        assert rates == pytest.approx([1.0] * 4 + [1e-3] * 6)
+        assert "cosine" in scheduler.strategies
+
     @pytest.mark.parametrize("epoch", [1, 5, 8])
     def test_resume_epoch(self, optimizer, epoch):
         scheduler = LRScheduler(optimizer, total_steps=10, warmup_steps=3)
