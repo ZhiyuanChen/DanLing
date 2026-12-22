@@ -6009,7 +6009,23 @@ class NestedTensor(torch.Tensor):
         return index[batch_dim], index[:batch_dim] + index[batch_dim + 1 :]
 
     def __getitem__(self, index: _Index | tuple[_Index, ...]) -> Tensor | NestedTensor:
-        r"""Retrieve element(s) by index, slice, list, tuple, or tensor mask."""
+        r"""
+        Retrieve element(s) by index, slice, list, tuple, or tensor mask.
+
+        An integer on the ragged axis gathers one position from every sample
+        into a new tensor. In-place changes to that tensor do not reach this
+        NestedTensor; assign through the same index instead.
+
+        Examples:
+            >>> nested_tensor = NestedTensor([torch.tensor([[1, 2], [3, 4]]), torch.tensor([[5, 6]])])
+            >>> nested_tensor[:, 0]
+            tensor([[1, 2],
+                    [5, 6]])
+            >>> nested_tensor[:, 0] = 0
+            >>> nested_tensor[:, 0]
+            tensor([[0, 0],
+                    [0, 0]])
+        """
         if not _is_compiling() and _transform_opaque(self):
             return _transform_delegate(torch.Tensor.__getitem__, (self, index), {})
         if isinstance(index, NestedTensor):
