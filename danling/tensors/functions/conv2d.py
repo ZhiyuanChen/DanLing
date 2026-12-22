@@ -215,7 +215,7 @@ def _packed_spatial_conv2d(input, weight, bias, stride, padding, dilation, group
         spatial = torch.cat((torch.ones_like(shape[:, :1]), shape[:, 1:]), dim=1)
     else:
         spatial = shape[:, 1:]
-    torch._assert_async(torch.all(spatial > 0), "conv2d input spatial dimensions must be positive")
+    torch._assert_async(torch.all(spatial > 0), "convolution input spatial dimensions must be positive")
     preserves_spatial = stride == (1, 1) and all(
         before[axis] + after[axis] == dilation[axis] * (int(weight.shape[axis + 2]) - 1) for axis in range(2)
     )
@@ -229,7 +229,7 @@ def _packed_spatial_conv2d(input, weight, bias, stride, padding, dilation, group
             [before[axis] + after[axis] - dilation[axis] * (int(weight.shape[axis + 2]) - 1) - 1 for axis in range(2)]
         )
         output_spatial = torch.div(spatial + shrink, spatial.new_tensor(stride), rounding_mode="floor") + 1
-        torch._assert_async(torch.all(output_spatial > 0), "conv2d output spatial dimensions must be positive")
+        torch._assert_async(torch.all(output_spatial > 0), "convolution output spatial dimensions must be positive")
         output_shape = torch.cat(
             (torch.full_like(shape[:, :1], out_channels), output_spatial[:, 1:] if rank_one else output_spatial), dim=1
         )
