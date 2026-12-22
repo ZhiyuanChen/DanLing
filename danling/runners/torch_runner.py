@@ -71,7 +71,7 @@ from .base_runner import BaseRunner
 from .checkpoints import TorchDistributedCheckpointManager, TorchFTCheckpointManager
 from .compile import Compiler
 from .config import RunnerConfig, normalize_stack_name
-from .loss import Loss, LossBatch, as_loss, criterion_loss, normalizer
+from .loss import Loss, LossBatch, LossState, as_loss, criterion_loss, normalizer
 from .mixins import Fp8Mixin
 from .mixins.fp8 import normalize_precision_name
 from .telemetry import LoopTelemetry, RuntimeDiagnostics
@@ -192,12 +192,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     _profiler: Any | None = None
     _profiler_trace_dir: str | None = None
     _profiler_operator_table_rows: int = 100
-    _current_batch: LossBatch | None = None
-    _loss_reporting_reduction: str | None = None
-    _accumulation_unit: float = 1.0
-    _accumulation_divisor_local: float = 0.0
-    _accumulation_divisor_total: float | None = None
-    _accumulation_mode: str | None = None
+    _loss_state_type: type[LossState] = LossState
     _train_window_will_flush: bool = False
     _optimizer_parameter_cache: OptimizerParameterCache | None = None
     _supports_torchft_runtime: bool = True
@@ -222,12 +217,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if checkpoint_backend == "auto":
             checkpoint_backend = "dcp" if self.world_size > 1 or config.get("ft.enabled", False) else "file"
         config["ckpt"]["backend"] = self._validate_checkpoint_backend(checkpoint_backend)
+        self._loss_state = self._loss_state_type()
         super().__init__(config)
 
     def __post_init__(self):
         self._construct_model()
-        self._accumulation_divisor_local = 0.0
-        self._accumulation_mode = None
         self._train_window_will_flush = False
         self._restored_loaders: set[str] = set()
         self._optimizer_parameter_cache = None
@@ -1392,7 +1386,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Apply an optional batch weight once and record the reporting terms."""
         denominator = None if terms.denominator is None else float(terms.denominator)
         active = bool(terms.active)
-        batch = self._current_batch
+        batch = self._loss_state.batch
         if denominator is not None and (not math.isfinite(denominator) or denominator < 0):
             raise ValueError("loss normalizer must be finite and nonnegative")
         weight = batch.weight if batch is not None else None
@@ -1422,12 +1416,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         terms = batch.result
         if not terms.active:
             return terms.value(), 0.0
-        self._loss_reporting_reduction = "sum" if terms.denominator is None else "mean"
+        self._loss_state.reduction = "sum" if terms.denominator is None else "mean"
         return terms.value(), terms.denominator
 
     def _loss_for_reporting(self, loss: torch.Tensor | None, normalizer: float | None, data: Any):
         summed = getattr(self.criterion, "reduction", None) == "sum"
-        self._loss_reporting_reduction = "sum" if summed and normalizer is None else "mean"
+        self._loss_state.reduction = "sum" if summed and normalizer is None else "mean"
         if loss is not None and normalizer == 0:
             return torch.zeros_like(loss)
         if loss is not None and summed and normalizer is not None:
@@ -1452,7 +1446,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
 
     def get_epoch_result(self) -> RoundDict:
         result = super().get_epoch_result()
-        summed = getattr(self, "_loss_reporting_reduction", None) == "sum"
+        summed = self._loss_state.reduction == "sum"
         if isinstance(self.model, nn.parallel.DistributedDataParallel):
             # Empty ranks have no local reduction, but must join the same
             # final collective as ranks that contributed a sum.
@@ -1561,7 +1555,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         if loss is None:
             return None
         total, normalizer = self._loss_totals(loss, loss_n)
-        summed = getattr(self, "_loss_reporting_reduction", None) == "sum"
+        summed = self._loss_state.reduction == "sum"
         payload_device = self.all_reduce_device()
         payload = torch.stack(
             (
@@ -1574,11 +1568,11 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             return None
         return payload[0] if summed else payload[0] / payload[1]
 
+    def _checkpoint_meters(self) -> tuple[AverageMeters, str | None]:
+        return self._evaluation_training_meters or (self.meters, self._loss_state.reduction)
+
     def _reset_accumulation_normalization(self) -> None:
-        self._accumulation_unit = 1.0
-        self._accumulation_divisor_local = 0.0
-        self._accumulation_divisor_total = None
-        self._accumulation_mode = None
+        self._loss_state.reset_window()
 
     def _record_loss_weight(
         self, denominator: float | None, *, active: bool = True, mode: str | None = None, unit: float = 1.0
@@ -1586,36 +1580,36 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         """Inactive microbatches cannot choose a reduction for the rest of the window."""
         if mode is None:
             if not active:
-                if self._accumulation_mode is None:
-                    self._accumulation_mode = "empty"
+                if self._loss_state.mode is None:
+                    self._loss_state.mode = "empty"
                 return
             mode = "sum" if denominator is None else "weighted"
-        if self._accumulation_mode in (None, "empty"):
+        if self._loss_state.mode in (None, "empty"):
             # A common unit cancels at optimizer_step. It keeps the upstream
             # gradient of a local mean near one even for large FP16 batches.
-            self._accumulation_unit = unit
-        elif self._accumulation_mode != mode:
+            self._loss_state.unit = unit
+        elif self._loss_state.mode != mode:
             raise ValueError("loss reduction changed within the current accumulation window")
-        elif unit > self._accumulation_unit:
-            self._scale_optimizer_gradients(self._accumulation_unit / unit)
-            self._accumulation_unit = unit
-        self._accumulation_mode = mode
+        elif unit > self._loss_state.unit:
+            self._scale_optimizer_gradients(self._loss_state.unit / unit)
+            self._loss_state.unit = unit
+        self._loss_state.mode = mode
         if active:
-            self._accumulation_divisor_local += 1.0 if denominator is None else denominator
+            self._loss_state.divisor_local += 1.0 if denominator is None else denominator
 
     def _gradient_scale_for_step(self) -> float | None:
-        if self._accumulation_mode is None:
+        if self._loss_state.mode is None:
             return None
-        total = self._reduce_loss_normalizer_total(self._accumulation_divisor_local)
-        self._accumulation_divisor_total = total
+        total = self._reduce_loss_normalizer_total(self._loss_state.divisor_local)
+        self._loss_state.divisor_total = total
         if total <= 0:
             return 0.0
-        if self._accumulation_mode == "sum":
+        if self._loss_state.mode == "sum":
             return float(max(self._loss_normalizer_sync_divisor(), 1))
-        return self._accumulation_unit * max(self._loss_normalizer_sync_divisor(), 1) / total
+        return self._loss_state.unit * max(self._loss_normalizer_sync_divisor(), 1) / total
 
     def _accumulation_is_empty(self) -> bool:
-        return self._accumulation_mode is not None and self._accumulation_divisor_total == 0
+        return self._loss_state.mode is not None and self._loss_state.divisor_total == 0
 
     def _optimizer_parameters_for_scaling(self) -> list[nn.Parameter]:
         if self.optimizer is None:
@@ -1978,22 +1972,12 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             "evaluate_metrics",
             "split",
             "_evaluation_result_index",
-            "_loss_reporting_reduction",
-            "_current_batch",
-            "_accumulation_mode",
-            "_accumulation_unit",
-            "_accumulation_divisor_local",
-            "_accumulation_divisor_total",
-            "_pipeline_loss_reduction",
-            "_pipeline_loss_divisor_local",
-            "_pipeline_loss_weighting",
-            "_pipeline_backward_scaled",
-            "_pipeline_batch_normalizer",
-            "_pipeline_target_normalizer",
-            "_pipeline_prescale",
+            "_loss_state",
         )
         absent = object()
         saved = {name: getattr(self, name, absent) for name in names}
+        # Validation continues from the training loss state and discards its changes.
+        self._loss_state = copy.copy(self._loss_state)
         mode = self.mode
         modules: dict[int, tuple[nn.Module, bool]] = {}
         for model in [self.model, self.ema, *(getattr(self, "model_parts", None) or ())]:
@@ -2084,8 +2068,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
     @contextmanager
     def _loss_batch(self, data: Any) -> Iterator[LossBatch]:
         """Scope a single reduction to a direct step or its enclosing training loop."""
-        if self._current_batch is not None:
-            yield self._current_batch
+        if self._loss_state.batch is not None:
+            yield self._loss_state.batch
             return
         weight = self._get_loss_normalizer(data)
         if weight is not None and (weight < 0 or not math.isfinite(weight)):
@@ -2096,7 +2080,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)) and len(data) > 1:
             target = data[1]
         batch = LossBatch(weight, target=target)
-        self._current_batch = batch
+        self._loss_state.batch = batch
         try:
             if isinstance(self.criterion, nn.Module) and (
                 self.criterion._forward_pre_hooks or self._observe_scalar_step()
@@ -2106,7 +2090,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             else:
                 yield batch
         finally:
-            self._current_batch = None
+            self._loss_state.batch = None
 
     @contextmanager
     def _train_batch(self, data: Any) -> Iterator[Any]:
@@ -2179,14 +2163,14 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             terms = self.compute_loss(pred, target)
             if terms is None:
                 raise ValueError("cannot run train_step: criterion did not produce a loss")
-            if not terms.numerator.requires_grad and self._current_batch is not None:
-                self._current_batch.prediction = pred
+            if not terms.numerator.requires_grad and self._loss_state.batch is not None:
+                self._loss_state.batch.prediction = pred
             skipped = self.backward(terms)
             if not skipped and self.metrics is not None and pred is not None and target is not None:
                 self.metrics.update(pred, target)
             self.step()
-            assert self._current_batch is not None and self._current_batch.result is not None
-            report = self._current_batch.result
+            assert self._loss_state.batch is not None and self._loss_state.batch.result is not None
+            report = self._loss_state.batch.result
         return pred, report.numerator.new_zeros(()) if skipped else report.value()
 
     def backward(self, loss: torch.Tensor | Loss) -> bool:
@@ -2196,7 +2180,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             Whether this micro-batch was replaced with zero.
         """
 
-        batch = self._current_batch
+        batch = self._loss_state.batch
         if not isinstance(loss, Loss):
             pred = batch.prediction if batch is not None else None
             target = batch.target if batch is not None else None
@@ -2216,14 +2200,14 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             # reduces gradients, even when a rank has no valid samples and
             # supplies no local denominator. Inside no_sync, ranks keep local
             # units until the window's last micro-batch agrees on the largest.
-            window = self._accumulation_mode
+            window = self._loss_state.mode
             vote = torch.tensor(
                 [
                     (active and denom is None) or window == "sum",
                     (active and denom is not None) or window == "weighted",
                     empty_rank,
                     rejected,
-                    max(unit, self._accumulation_unit),
+                    max(unit, self._loss_state.unit),
                 ],
                 device=self.all_reduce_device(),
                 dtype=torch.float64,
@@ -2244,8 +2228,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         discard = not active or bool(rejected)
         if discard and batch is not None:
             batch.result = Loss(loss.detach().new_zeros(()), denom, active)
-        if self._accumulation_unit != 1:
-            loss = loss / self._accumulation_unit
+        if self._loss_state.unit != 1:
+            loss = loss / self._loss_state.unit
         if sync and (empty_rank or rejected):
             self._sync_partial_backward(loss, discard)
         elif not discard:
@@ -2270,8 +2254,8 @@ class TorchRunner(Fp8Mixin, BaseRunner):
             if discard:
                 # Use the actual forward graph, including for a detached empty
                 # objective. DDP may have marked unrelated branches ready.
-                if not loss.requires_grad and self._current_batch is not None:
-                    leaves = torch.utils._pytree.tree_leaves(self._current_batch.prediction)
+                if not loss.requires_grad and self._loss_state.batch is not None:
+                    leaves = torch.utils._pytree.tree_leaves(self._loss_state.batch.prediction)
                     outputs = [t for t in leaves if isinstance(t, torch.Tensor) and t.requires_grad]
                     if not outputs:
                         raise ValueError("Distributed backward needs a connected prediction on inactive ranks.")
@@ -2503,14 +2487,14 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         self.metrics = self.train_metrics
         progress = self._train_progress
         if state.active_split is None or progress is not None:
-            self._loss_reporting_reduction = None
+            self._loss_state.reduction = None
             self.meters.reset()
             if self.metrics is not None:
                 self.metrics.reset()
         state.active_split = split
         if progress is not None:
             self.meters.load_state_dict(progress["meters"])
-            self._loss_reporting_reduction = progress["loss_reduction"]
+            self._loss_state.reduction = progress["loss_reduction"]
             if "metrics" in progress:
                 if self.metrics is None:
                     raise ValueError("resuming this training split requires train_metrics")
@@ -3211,7 +3195,7 @@ class TorchRunner(Fp8Mixin, BaseRunner):
         length = None if total is None else total - 1
         self.mode = RunnerMode.evaluate
         self.split = split
-        self._loss_reporting_reduction = None
+        self._loss_state.reduction = None
         self.meters = AverageMeters()
         self.metrics = self.evaluate_metrics
         if self.metrics is not None:

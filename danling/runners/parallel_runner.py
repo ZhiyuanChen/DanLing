@@ -24,6 +24,7 @@ import os
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import repeat
 from typing import Any, Iterator
@@ -41,7 +42,7 @@ from danling.data import DataLoaderDict, StepProxyLoader, to_device
 from .checkpoints import TorchDistributedCheckpointManager
 from .config import RunnerConfig
 from .fsdp import build_fsdp2_kwargs, normalize_policy_dtype, normalize_reshard_after_forward
-from .loss import LossBatch
+from .loss import LossBatch, LossState
 from .topology import ParallelContext, ParallelTopology
 from .torch_runner import TorchRunner, _IndexedBatch, _local_reduction_tensor
 
@@ -79,6 +80,19 @@ with try_import() as activation_checkpoint:
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
         apply_activation_checkpointing as apply_torch_activation_checkpointing,
     )
+
+
+@dataclass
+class PipelineLossState(LossState):
+    """Loss state of the current pipeline schedule step."""
+
+    weighting: str | None = None
+    backward_scaled: bool = False
+    batch_weight: float | None = None
+    prescale: float = 1.0
+    chunks: list[tuple[torch.Tensor | float | None, bool]] = field(default_factory=list)
+    pipeline_reduction: str | None = None
+    pipeline_divisor: float = 0.0
 
 
 class _PipelineStreamLoader:
@@ -219,8 +233,8 @@ class ParallelRunner(TorchRunner):
     _parallel_groups_initialized: bool = False
     _supports_torchft_runtime: bool = True
     _fault_tolerance_reduced_domains = frozenset({"data", "batch", "loss", "optimizer", "fsdp"})
-    _pipeline_loss_divisor_local: float = 0.0
-    _pipeline_loss_weighting: str | None = None
+    _loss_state_type: type[LossState] = PipelineLossState
+    _loss_state: PipelineLossState
 
     model_parts: list[nn.Module]
 
@@ -385,8 +399,6 @@ class ParallelRunner(TorchRunner):
 
     def __post_init__(self):
         self._construct_model()
-        self._pipeline_loss_divisor_local = 0.0
-        self._pipeline_loss_weighting = None
         if self.fsdp_enabled:
             parallel_fsdp.check()
         if self.config.activation_checkpoint.enabled:
@@ -1091,54 +1103,57 @@ class ParallelRunner(TorchRunner):
         else:
             # Only the stage owning the target can interpret batch metadata.
             # Other stages may have nothing but a step placeholder.
-            self._current_batch = LossBatch(None)
+            self._loss_state.batch = LossBatch(None)
             try:
-                yield self._current_batch
+                yield self._loss_state.batch
             finally:
-                self._current_batch = None
+                self._loss_state.batch = None
 
     def _pipeline_loss(self, pred: Any, target: Any) -> torch.Tensor:
         terms = self.compute_loss(pred, target)
         if terms is None:
             raise ValueError("cannot compute pipeline loss: criterion did not produce a loss")
-        if self._pipeline_loss_weighting is None:
+        state = self._loss_state
+        if state.weighting is None:
             return terms.value()
 
         numerator, denominator, active = terms
-        weight = self._pipeline_batch_normalizer
+        weight = state.batch_weight
         if isinstance(denominator, torch.Tensor):
             denominator = denominator.detach()
         # Do not run a discarded criterion's VJP. A zero upstream derivative
         # still produces NaNs through e.g. division by a zero mask count.
         enabled = weight != 0 and bool(active)
-        self._pipeline_weights.append((denominator, enabled))
+        state.chunks.append((denominator, enabled))
         if not enabled:
             if not isinstance(pred, torch.Tensor):
                 raise TypeError("inactive pipeline losses require a tensor prediction")
             numerator = pred.real.reshape(-1)[:0].sum()
-        elif denominator is not None and self._pipeline_prescale != 1:
-            numerator = numerator * self._pipeline_prescale
-        if self._pipeline_loss_weighting == "train" and self.grad_scaler is not None:
+        elif denominator is not None and state.prescale != 1:
+            numerator = numerator * state.prescale
+        if state.weighting == "train" and self.grad_scaler is not None:
             return self.grad_scaler.scale(numerator)
         return numerator
 
     def _prepare_pipeline_loss_normalization(self, weight: float | None, target: Any) -> None:
-        self._pipeline_weights: list[tuple[torch.Tensor | float | None, bool]] = []
-        self._pipeline_loss_reduction = "mean"
-        self._pipeline_batch_normalizer = weight
-        self._pipeline_prescale = 1.0
-        if weight and self._pipeline_loss_weighting == "train" and self._loss_normalizer_sync_divisor() > 1:
+        state = self._loss_state
+        state.chunks = []
+        state.pipeline_reduction = "mean"
+        state.batch_weight = weight
+        state.prescale = 1.0
+        if weight and state.weighting == "train" and self._loss_normalizer_sync_divisor() > 1:
             # Native DDP/FSDP stages reduce gradients inside schedule.step().
             # Apply the known part of a replica-specific weight before that
             # reduction. The actual contributions determine the final scale.
-            self._pipeline_prescale = weight / (self._tensor_loss_normalizer(target) or 1.0)
+            state.prescale = weight / (self._tensor_loss_normalizer(target) or 1.0)
 
     def _finish_pipeline_loss_normalization(self, losses: list[torch.Tensor]) -> float:
         # Schedules also invoke loss_fn for metadata inference. Only the last
         # len(losses) callbacks belong to this batch.
-        chunks = self._pipeline_weights[-len(losses) :] if losses else []
-        self._pipeline_weights.clear()
-        weight = self._pipeline_batch_normalizer
+        state = self._loss_state
+        chunks = state.chunks[-len(losses) :] if losses else []
+        state.chunks.clear()
+        weight = state.batch_weight
         present = self.pipeline_has_last_stage and bool(losses)
         active = present and (not chunks or any(flag for _, flag in chunks)) and weight != 0
         summed = active and (not chunks or any(count is None and flag for count, flag in chunks))
@@ -1156,7 +1171,7 @@ class ParallelRunner(TorchRunner):
         scale = 1.0
         if weight is not None and active and not invalid:
             if mean:
-                scale = weight / (natural or 1.0) / self._pipeline_prescale
+                scale = weight / (natural or 1.0) / state.prescale
             if summed and not mean:
                 summed, mean = False, True
             divisor = weight
@@ -1174,7 +1189,7 @@ class ParallelRunner(TorchRunner):
             dist.broadcast(payload, src=source_rank, group=self.pipeline_group)
             present, active, invalid, summed, mean, default_sum, divisor, scale = payload.tolist()
 
-        training = self._pipeline_loss_weighting == "train"
+        training = state.weighting == "train"
         if self._loss_normalizer_sync_divisor() > 1:
             # A rank-specific correction after the native reducer has run
             # would silently give different updates to replicated parameters.
@@ -1193,8 +1208,8 @@ class ParallelRunner(TorchRunner):
             raise ValueError("loss normalizer must be finite and nonnegative")
         if mean and summed:
             raise ValueError("pipeline loss reduction changed between microbatches or replicas")
-        self._pipeline_loss_reduction = "sum" if summed or (not mean and default_sum) else "mean"
-        self._pipeline_loss_divisor_local = divisor
+        state.pipeline_reduction = "sum" if summed or (not mean and default_sum) else "mean"
+        state.pipeline_divisor = divisor
         if training and present:
             mode = "sum" if summed else "weighted" if mean else None
             self._record_loss_weight(None if summed else divisor, active=bool(active), mode=mode)
@@ -1202,7 +1217,7 @@ class ParallelRunner(TorchRunner):
 
     def _loss_for_reporting(self, loss: torch.Tensor | None, normalizer: float | None, data: Any):
         if self.pipeline_schedule is not None:
-            self._loss_reporting_reduction = self._pipeline_loss_reduction
+            self._loss_state.reduction = self._loss_state.pipeline_reduction
             # All pipeline ranks enter meter collectives in the same key order;
             # only last-stage reporters add a nonzero observation weight.
             self.meters.loss.update(0.0, n=0)
@@ -1216,9 +1231,9 @@ class ParallelRunner(TorchRunner):
             self.pipeline_schedule is not None
             and self.pipeline_has_last_stage
             and loss_n != 0
-            and hasattr(self, "_pipeline_loss_reduction")
+            and self._loss_state.pipeline_reduction is not None
         ):
-            loss_n = self._pipeline_loss_divisor_local
+            loss_n = self._loss_state.pipeline_divisor
         return super()._loss_totals(loss, loss_n)
 
     def _sum_loss_for_reporting(self, loss: torch.Tensor) -> torch.Tensor:
@@ -1370,7 +1385,7 @@ class ParallelRunner(TorchRunner):
         return payload
 
     def reduce_loss_for_logging(self, loss: torch.Tensor | None, loss_n: float | None) -> torch.Tensor | None:
-        summed = getattr(self, "_loss_reporting_reduction", None) == "sum"
+        summed = self._loss_state.reduction == "sum"
         if self.pipeline_schedule is None:
             if loss is None:
                 return None
@@ -1449,7 +1464,7 @@ class ParallelRunner(TorchRunner):
 
     def _pipeline_batch_weight(self, data: Any) -> float | None:
         # The reporting stage receives supervision, not the input stage's loader batch.
-        if self._current_batch is not None and self._current_batch.weight == 0:
+        if self._loss_state.batch is not None and self._loss_state.batch.weight == 0:
             return 0.0
         if data is None:
             return None
@@ -1516,16 +1531,17 @@ class ParallelRunner(TorchRunner):
         if not (self.pipeline_has_last_stage and losses):
             return None
         loss = torch.stack(losses).sum() * scale
-        if getattr(self, "_pipeline_backward_scaled", False) and self.grad_scaler is not None:
+        state = self._loss_state
+        if state.backward_scaled and self.grad_scaler is not None:
             loss = loss / self.grad_scaler.get_scale()
-        if getattr(self, "_pipeline_loss_reduction", None) == "sum":
+        if state.pipeline_reduction == "sum":
             return loss
-        if self._pipeline_loss_divisor_local > 0:
-            loss = loss / self._pipeline_loss_divisor_local
+        if state.pipeline_divisor > 0:
+            loss = loss / state.pipeline_divisor
         return loss
 
     def _run_pipeline_schedule(self, data: Any, *, training: bool) -> torch.Tensor | None:
-        self._pipeline_loss_weighting = "train" if training else "eval"
+        self._loss_state.weighting = "train" if training else "eval"
         losses: list[torch.Tensor] = []
         previous = {}
         try:
@@ -1562,7 +1578,7 @@ class ParallelRunner(TorchRunner):
                     parameter.grad = gradient
                 else:
                     parameter.grad.add_(gradient)
-            self._pipeline_loss_weighting = None
+            self._loss_state.weighting = None
 
     @contextmanager
     def train_context(self):
@@ -1606,7 +1622,7 @@ class ParallelRunner(TorchRunner):
             raise NotImplementedError("skip_nonfinite_loss is not supported by pipeline schedules")
 
         with self.train_context():
-            self._pipeline_backward_scaled = self.grad_scaler is not None
+            self._loss_state.backward_scaled = self.grad_scaler is not None
             if self.grad_scaler is not None:
                 # Only last stages own a loss, but every optimizer must unscale
                 # incoming scaled activation gradients with initialized state.
@@ -1642,7 +1658,7 @@ class ParallelRunner(TorchRunner):
             return super().evaluate_step(data)
 
         with self.infer_context():
-            self._pipeline_backward_scaled = False
+            self._loss_state.backward_scaled = False
             loss = self._run_pipeline_schedule(data, training=False)
         return None, loss
 

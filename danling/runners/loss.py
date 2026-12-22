@@ -75,6 +75,25 @@ class LossBatch:
         self.target = args[1] if len(args) > 1 else kwargs.get("target")
 
 
+@dataclass
+class LossState:
+    """Loss bookkeeping that an evaluation inside training swaps out as a whole."""
+
+    batch: LossBatch | None = None
+    reduction: str | None = None
+    mode: str | None = None
+    unit: float = 1.0
+    divisor_local: float = 0.0
+    divisor_total: float | None = None
+
+    def reset_window(self) -> None:
+        """Start a new accumulation window."""
+        self.mode = None
+        self.unit = 1.0
+        self.divisor_local = 0.0
+        self.divisor_total = None
+
+
 def is_classification_loss(criterion: Any) -> TypeGuard[nn.CrossEntropyLoss | nn.NLLLoss]:
     return isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)) and type(criterion).forward in (
         nn.CrossEntropyLoss.forward,

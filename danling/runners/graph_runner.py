@@ -320,7 +320,7 @@ class GraphRunner(TorchRunner):
             inputs, target = self._split_batch(data)
             unit = torch.ones((), dtype=torch.float64, device=self.device)
             pred, loss, grads = self.graph_train_step(inputs, target, unit)
-            batch = self._current_batch
+            batch = self._loss_state.batch
             if batch is not None and batch.prediction is not None:
                 terms = as_loss(loss, self.criterion, batch.prediction, batch.target)
             else:
@@ -338,10 +338,10 @@ class GraphRunner(TorchRunner):
                 if grads is None:
                     # Let native AccumulateGrad own dense and expanded VJPs.
                     torch.autograd.backward(
-                        terms.numerator / self._accumulation_unit, inputs=self.graph_train_step_params
+                        terms.numerator / self._loss_state.unit, inputs=self.graph_train_step_params
                     )
                 else:
-                    scale *= float(scalar_weight if scalar_weight is not None else 1) / self._accumulation_unit
+                    scale *= float(scalar_weight if scalar_weight is not None else 1) / self._loss_state.unit
                     if scale != 1:
                         grads = tuple(None if grad is None else grad * scale for grad in grads)
                     self._accumulate_graph_gradients(self.graph_train_step_params, grads)

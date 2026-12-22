@@ -952,7 +952,7 @@ class BaseRunner(metaclass=MetaRunner):
         return self.dataloaders.state_dict()
 
     def _checkpoint_meters(self) -> tuple[AverageMeters, str | None]:
-        return self._evaluation_training_meters or (self.meters, getattr(self, "_loss_reporting_reduction", None))
+        return self._evaluation_training_meters or (self.meters, None)
 
     def _checkpoint_train_progress(self) -> Mapping[str, Any] | None:
         """Snapshot only local statistics. Collectives belong to split completion."""
