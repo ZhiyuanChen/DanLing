@@ -6123,8 +6123,11 @@ class NestedTensor(torch.Tensor):
         for batch-second) can change the sample shape. An explicit trailing
         slice such as ``x[i, :]`` broadcasts into the existing sample.
 
+        A boolean NestedTensor index with the same layout writes ``value``
+        where it is true, as :meth:`masked_fill` does.
+
         Args:
-            index: The index to modify. Can be an integer, slice, list, or tuple.
+            index: The index to modify. Can be an integer, slice, list, tuple, or boolean NestedTensor.
             value: The new value to set. Can be a Tensor or NestedTensor.
 
         Examples:
@@ -6135,8 +6138,17 @@ class NestedTensor(torch.Tensor):
             >>> nested_tensor[1] = torch.tensor([9, 10, 11, 12])
             >>> nested_tensor.shape
             torch.Size([2, 4])
+            >>> nested_tensor[nested_tensor > 8] = 0
+            >>> nested_tensor
+            NestedTensor([
+                [6, 7, 8],
+                [0, 0, 0, 0]
+            ])
         """
         self._check_subset_write()
+        if isinstance(index, NestedTensor):
+            self.copy_(torch.where(index, value, self))
+            return
         index = self._normalize_index(index)
         batch, rest = self._split_index(index)
         indices: Sequence[int]
